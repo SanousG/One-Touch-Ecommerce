@@ -336,46 +336,51 @@ function CreateProductDialog({ categories, onClose }: { categories: CategoryDTO[
   return (
     <Dialog title="Nuevo producto" onClose={onClose}>
       <form onSubmit={submit} className="space-y-3">
-        <Field label="Nombre del producto">
-          <input required minLength={2} maxLength={120} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className={inputClass} />
+        <Field label="Nombre del producto" hint="Nombre comercial que verá el cliente en la tienda y en los mensajes.">
+          <input required minLength={2} maxLength={120} placeholder="Ejemplo: Mouse Redragon M913" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className={inputClass} />
         </Field>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Categoría">
+          <Field label="Categoría" hint="Sirve para organizar y filtrar el catálogo. Puede dejarse sin categoría.">
             <select value={form.categoryId} onChange={(e) => setForm({ ...form, categoryId: e.target.value })} className={inputClass}>
               <option value="">Sin categoría</option>
               {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </Field>
-          <Field label="Precio de la variante (S/)">
-            <input required type="number" step="0.01" min="0" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} className={inputClass} />
+          <Field label="Precio de la variante (S/)" hint="Precio de venta por unidad. Puede incluir céntimos, por ejemplo 99.90.">
+            <input required type="number" step="0.01" min="0" placeholder="0.00" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} className={inputClass} />
           </Field>
-          <Field label="Nombre de variante">
-            <input value={form.variantName} onChange={(e) => setForm({ ...form, variantName: e.target.value })} className={inputClass} />
+          <Field label="Nombre de variante" hint="Identifica esta presentación: color, tamaño o modelo. Use “Predeterminada” si solo existe una.">
+            <input maxLength={80} placeholder="Ejemplo: Negro" value={form.variantName} onChange={(e) => setForm({ ...form, variantName: e.target.value })} className={inputClass} />
           </Field>
-          <Field label="SKU (opcional)">
-            <input value={form.variantSku} onChange={(e) => setForm({ ...form, variantSku: e.target.value })} className={inputClass} />
+          <Field label="SKU (opcional)" hint="Código interno único para inventario. Si lo deja vacío, el sistema generará uno.">
+            <input maxLength={40} placeholder="Ejemplo: M-0003" value={form.variantSku} onChange={(e) => setForm({ ...form, variantSku: e.target.value })} className={inputClass} />
           </Field>
         </div>
-        <Field label="Descripción">
-          <textarea rows={3} maxLength={1000} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} className={inputClass} />
+        <Field label="Descripción" hint="Explique características y beneficios reales. Esta información también ayuda al BOT y a la generación de flujos con IA.">
+          <textarea rows={3} maxLength={1000} placeholder="Ejemplo: Mouse inalámbrico con botones programables…" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} className={`${inputClass} h-auto min-h-20 py-2`} />
         </Field>
-        <label className="flex cursor-pointer flex-col gap-1.5">
-          <span className="text-xs font-medium text-muted">Foto del producto (opcional)</span>
-          <span className="flex items-center gap-2 rounded-lg border border-dashed border-border bg-background px-3 py-2 text-xs text-muted hover:text-primary">
-            <Icon name="upload" size={18} className="text-primary" />
-            {imageFile ? imageFile.name : "JPG / PNG / WebP · máx. 5 MB"}
-          </span>
-          <input
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            className="hidden"
-            disabled={saving || Boolean(createdId)}
-            onChange={(event) => {
-              setImageFile(event.target.files?.[0] ?? null);
-              event.target.value = "";
-            }}
+        <div className="flex flex-col gap-1.5">
+          <FieldLabel
+            label="Foto del producto (opcional)"
+            hint="Se utilizará como portada inicial. Formatos permitidos: JPG, PNG o WebP; máximo 5 MB. AVIF aún no está habilitado."
           />
-        </label>
+          <label className="cursor-pointer">
+            <span className="flex items-center gap-2 rounded-lg border border-dashed border-border bg-background px-3 py-2 text-xs text-muted hover:text-primary">
+              <Icon name="upload" size={18} className="text-primary" />
+              {imageFile ? imageFile.name : "JPG / PNG / WebP · máx. 5 MB"}
+            </span>
+            <input
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              className="hidden"
+              disabled={saving || Boolean(createdId)}
+              onChange={(event) => {
+                setImageFile(event.target.files?.[0] ?? null);
+                event.target.value = "";
+              }}
+            />
+          </label>
+        </div>
         {error ? <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p> : null}
         <div className="flex justify-end gap-2 pt-2">
           <button type="button" onClick={onClose} className="rounded-lg border border-border px-4 py-2 text-sm">{createdId ? "Cerrar" : "Cancelar"}</button>
@@ -391,19 +396,43 @@ function CreateProductDialog({ categories, onClose }: { categories: CategoryDTO[
 export const inputClass =
   "h-10 w-full rounded-lg border border-border bg-background px-3 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20";
 
-export function Field({ label, children }: { label: string; children: React.ReactNode }) {
+export function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (
     <label className="flex flex-col gap-1.5">
-      <span className="text-xs font-medium text-muted">{label}</span>
+      <FieldLabel label={label} hint={hint} />
       {children}
     </label>
   );
 }
 
+function FieldLabel({ label, hint }: { label: string; hint?: string }) {
+  return (
+    <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
+      {label}
+      {hint ? (
+        <span
+          tabIndex={0}
+          aria-label={`Ayuda: ${hint}`}
+          className="group relative inline-flex cursor-help rounded-full text-muted outline-none focus:text-primary focus:ring-2 focus:ring-primary/20"
+        >
+          <Icon name="help" size={14} />
+          <span
+            role="tooltip"
+            className="pointer-events-none invisible absolute bottom-full left-1/2 z-40 mb-2 w-64 -translate-x-1/2 rounded-lg bg-slate-900 px-3 py-2 text-left text-[11px] font-normal leading-4 text-white opacity-0 shadow-lg transition-opacity group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100"
+          >
+            {hint}
+            <span className="absolute left-1/2 top-full -translate-x-1/2 border-4 border-transparent border-t-slate-900" />
+          </span>
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
 export function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" onClick={onClose}>
-      <div className="w-full max-w-lg rounded-xl border border-border bg-surface p-6 shadow-xl" onClick={(event) => event.stopPropagation()}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-x-hidden overflow-y-auto bg-slate-900/40 p-4" onClick={onClose}>
+      <div className="my-auto w-full max-w-lg rounded-xl border border-border bg-surface p-6 shadow-xl" onClick={(event) => event.stopPropagation()}>
         <h2 className="mb-4 text-lg font-semibold">{title}</h2>
         {children}
       </div>

@@ -12,6 +12,10 @@ import {
 } from "./validation";
 import {
   DEFAULT_TEMPLATE_TYPES,
+  defaultConfig,
+  normalizeLegacyDecisionHandles,
+  type AIFlowPlan,
+  type AIFlowPreview,
   type FlowDTO,
   type FlowDiagramDTO,
   type FlowVersionDTO,
@@ -21,6 +25,7 @@ import {
   type TemplateType,
   type TemplateTypeDTO,
 } from "./types";
+import { generateSalesFlowPlan, normalizeAIFlowPlan } from "./ai-generator";
 
 export class FlowNotFoundError extends Error {
   constructor(message = "Flujo no encontrado") {
@@ -342,6 +347,21 @@ export async function updateTemplate(actor: Actor, templateId: string, input: Re
   return toTemplateDTO(updated);
 }
 
+export async function deleteTemplate(actor: Actor, templateId: string): Promise<{ id: string }> {
+  assertFlowManager(actor.role);
+  const existing = await getPrisma().messageTemplate.findFirst({
+    where: { id: templateId, tenantId: actor.tenantId },
+    select: { id: true, mediaId: true },
+  });
+  if (!existing) throw new FlowNotFoundError("Plantilla no encontrada");
+
+  await getPrisma().messageTemplate.delete({ where: { id: existing.id } });
+  if (existing.mediaId) {
+    await deleteTemplateMedia(actor, existing.mediaId).catch(() => null);
+  }
+  return { id: existing.id };
+}
+
 const flowInclude = {
   draft: true,
   published: true,
@@ -358,13 +378,14 @@ function toVersionDTO(version: {
   templates: Prisma.JsonValue;
   globalFlows: Prisma.JsonValue;
 }): FlowVersionDTO {
+  const diagram = normalizeLegacyDecisionHandles({
+    nodes: Array.isArray(version.nodes) ? (version.nodes as FlowDiagramDTO["nodes"]) : [],
+    edges: Array.isArray(version.edges) ? (version.edges as FlowDiagramDTO["edges"]) : [],
+  });
   return {
     version: version.version,
     revision: version.revision,
-    diagram: {
-      nodes: Array.isArray(version.nodes) ? (version.nodes as FlowDiagramDTO["nodes"]) : [],
-      edges: Array.isArray(version.edges) ? (version.edges as FlowDiagramDTO["edges"]) : [],
-    },
+    diagram,
     templates: (version.templates ?? {}) as Record<string, TemplateSnapshotItem>,
     globalFlows: (version.globalFlows ?? {}) as Record<string, GlobalFlowSnapshotItem>,
   };
@@ -421,6 +442,24 @@ export async function listFlows(actor: Actor, scope?: "PRODUCT" | "GLOBAL"): Pro
 
 export async function getFlow(actor: Actor, flowId: string): Promise<FlowDTO> {
   return toDTO(await findOwnedFlow(actor, flowId));
+}
+
+export async function deleteFlow(actor: Actor, flowId: string): Promise<{ id: string }> {
+  assertFlowManager(actor.role);
+  const existing = await getPrisma().salesFlow.findFirst({
+    where: { id: flowId, tenantId: actor.tenantId },
+    select: { id: true },
+  });
+  if (!existing) throw new FlowNotFoundError();
+
+  await getPrisma().$transaction(async (tx) => {
+    await tx.salesFlow.update({
+      where: { id: existing.id },
+      data: { draftVersionId: null, publishedVersionId: null },
+    });
+    await tx.salesFlow.delete({ where: { id: existing.id } });
+  });
+  return { id: existing.id };
 }
 
 export async function getFlowStatusByProduct(actor: Actor): Promise<Record<string, { status: "none" | "draft" | "published" | "changes"; flowId?: string }>> {
@@ -518,6 +557,402 @@ export async function createFlow(actor: Actor, input: Record<string, unknown>): 
     });
     await tx.salesFlow.update({ where: { id: flow.id }, data: { draftVersionId: version.id } });
     return flow.id;
+  }, { maxWait: 30_000, timeout: 30_000 });
+
+  return getFlow(actor, flowId);
+}
+
+export async function duplicateFlow(
+  actor: Actor,
+  sourceFlowId: string,
+  input: Record<string, unknown>,
+): Promise<FlowDTO> {
+  assertFlowManager(actor.role);
+  const source = await findOwnedFlow(actor, sourceFlowId);
+  if (!source.draft) throw new FlowNotFoundError();
+
+  const scope = input.scope === "PRODUCT" ? "PRODUCT" : "GLOBAL";
+  let productId: string | null = null;
+  let name: string;
+  let preferredSlug: string;
+
+  if (scope === "PRODUCT") {
+    if (typeof input.productId !== "string" || !input.productId) {
+      throw new FlowInputError("Seleccione el producto de destino");
+    }
+    const product = await getPrisma().product.findFirst({
+      where: { id: input.productId, tenantId: actor.tenantId },
+      select: { id: true, name: true, slug: true },
+    });
+    if (!product) throw new FlowNotFoundError("Producto de destino no encontrado");
+    const existing = await getPrisma().salesFlow.findFirst({
+      where: { tenantId: actor.tenantId, productId: product.id },
+      select: { id: true },
+    });
+    if (existing) throw new FlowConflictError("El producto de destino ya tiene un flujo principal");
+    productId = product.id;
+    name = product.name;
+    preferredSlug = product.slug;
+  } else {
+    name = text(input.name ?? `${source.name} (copia)`, 80, "Nombre", true);
+    preferredSlug = name;
+  }
+
+  const slug = await uniqueSlug(actor.tenantId, preferredSlug);
+  const sourceVersion = source.draft;
+  const flowId = await getPrisma().$transaction(async (tx) => {
+    const copy = await tx.salesFlow.create({
+      data: {
+        tenantId: actor.tenantId,
+        productId,
+        scope,
+        name,
+        slug,
+        description: source.description,
+        createdById: actor.userId,
+        updatedById: actor.userId,
+      },
+    });
+    const version = await tx.salesFlowVersion.create({
+      data: {
+        tenantId: actor.tenantId,
+        flowId: copy.id,
+        version: 1,
+        nodes: sourceVersion.nodes as unknown as Prisma.InputJsonValue,
+        edges: sourceVersion.edges as unknown as Prisma.InputJsonValue,
+        templates: sourceVersion.templates as unknown as Prisma.InputJsonValue,
+        globalFlows: sourceVersion.globalFlows as unknown as Prisma.InputJsonValue,
+        createdById: actor.userId,
+      },
+    });
+    await tx.salesFlow.update({
+      where: { id: copy.id },
+      data: { draftVersionId: version.id },
+    });
+    return copy.id;
+  }, { maxWait: 30_000, timeout: 30_000 });
+
+  return getFlow(actor, flowId);
+}
+
+export async function generateFlowDraftWithAI(
+  actor: Actor,
+  flowId: string,
+  input: Record<string, unknown>,
+): Promise<FlowDTO | AIFlowPreview> {
+  assertFlowManager(actor.role);
+  const flow = await findOwnedFlow(actor, flowId);
+  if (!flow.draft || flow.scope !== "PRODUCT" || !flow.productId) {
+    throw new FlowInputError("La generación con IA solo está disponible para flujos de producto");
+  }
+
+  const applying = input.mode === "apply";
+  const allowImage = input.allowImage !== false;
+  const allowVideo = input.allowVideo === true;
+
+  const product = await getPrisma().product.findFirst({
+    where: { id: flow.productId, tenantId: actor.tenantId },
+    select: {
+      name: true,
+      description: true,
+      variants: {
+        where: { isActive: true },
+        orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
+        select: {
+          sku: true,
+          name: true,
+          price: true,
+          stockPhysical: true,
+          stockReserved: true,
+        },
+      },
+      images: {
+        orderBy: [{ isCover: "desc" }, { position: "asc" }],
+        select: { id: true, mimeType: true, fileName: true },
+      },
+    },
+  });
+  if (!product) throw new FlowNotFoundError("Producto no encontrado");
+
+  const image = allowImage
+    ? product.images.find((item) => item.mimeType.startsWith("image/"))
+    : null;
+  const video = allowVideo
+    ? product.images.find((item) => item.mimeType.startsWith("video/"))
+    : null;
+  const productContext = [
+    `Nombre: ${product.name}`,
+    product.description ? `Descripción: ${product.description}` : "",
+    ...product.variants.map((variant) => [
+      `Variante: ${variant.name}`,
+      `SKU: ${variant.sku}`,
+      `Precio: S/ ${variant.price.toFixed(2)}`,
+      `Stock disponible: ${Math.max(0, variant.stockPhysical - variant.stockReserved)}`,
+    ].join(" | ")),
+  ].filter(Boolean).join("\n");
+
+  let plan: AIFlowPlan;
+  if (applying) {
+    const submittedPlan = normalizeAIFlowPlan(input.plan);
+    if (!submittedPlan) throw new FlowInputError("La propuesta de la IA ya no es válida. Genérela nuevamente.");
+    plan = submittedPlan;
+  } else {
+    const objective = text(input.objective, 1000, "Objetivo", true);
+    const instructions = text(input.instructions, 2000, "Condiciones");
+    const tone = ["amable", "profesional", "directo"].includes(String(input.tone))
+      ? String(input.tone)
+      : "amable";
+    const complexity = input.complexity === "completo" ? "completo" : "simple";
+    try {
+      plan = await generateSalesFlowPlan({
+        productContext,
+        objective,
+        instructions,
+        tone,
+        complexity,
+        allowImage: Boolean(image),
+        allowVideo: Boolean(video),
+      });
+    } catch {
+      throw new FlowInputError("La IA no pudo generar un flujo válido. Intente nuevamente con instrucciones más específicas.");
+    }
+  }
+
+  if (!applying) {
+    const terminalBranches = plan.options.filter(
+      (option) => option.next !== "DECISION" || option.templateType === "CHECKOUT",
+    ).length;
+    return {
+      plan,
+      productName: product.name,
+      availableMedia: {
+        image: Boolean(image),
+        video: Boolean(video),
+      },
+      summary: {
+        templates: plan.intro.length + plan.options.length + 1,
+        blocks: 5 + plan.options.length + terminalBranches,
+        branches: plan.options.length + 1,
+      },
+    };
+  }
+
+  const draft = flow.draft;
+
+  await getPrisma().$transaction(async (tx) => {
+    const createdTemplates: Array<{
+      key: string;
+      id: string;
+      name: string;
+      type: string;
+      content: string;
+      imageId: string | null;
+      mediaId: null;
+    }> = [];
+
+    for (const [index, item] of plan.intro.entries()) {
+      const imageId = item.media === "IMAGE" ? image?.id ?? null : item.media === "VIDEO" ? video?.id ?? null : null;
+      const created = await tx.messageTemplate.create({
+        data: {
+          tenantId: actor.tenantId,
+          name: item.name,
+          type: item.type,
+          content: item.content,
+          imageId,
+        },
+      });
+      createdTemplates.push({ key: `intro_${index}`, id: created.id, name: created.name, type: created.type, content: created.content, imageId: created.imageId, mediaId: null });
+    }
+
+    for (const [index, option] of plan.options.entries()) {
+      const created = await tx.messageTemplate.create({
+        data: {
+          tenantId: actor.tenantId,
+          name: option.templateName,
+          type: option.templateType,
+          content: option.content,
+        },
+      });
+      createdTemplates.push({ key: `option_${index}`, id: created.id, name: created.name, type: created.type, content: created.content, imageId: null, mediaId: null });
+    }
+
+    const fallbackTemplate = await tx.messageTemplate.create({
+      data: {
+        tenantId: actor.tenantId,
+        name: plan.fallback.templateName,
+        type: "FAQ",
+        content: plan.fallback.content,
+      },
+    });
+    createdTemplates.push({
+      key: "fallback",
+      id: fallbackTemplate.id,
+      name: fallbackTemplate.name,
+      type: fallbackTemplate.type,
+      content: fallbackTemplate.content,
+      imageId: null,
+      mediaId: null,
+    });
+
+    const templateByKey = new Map(createdTemplates.map((item) => [item.key, item]));
+    const nodes: FlowDiagramDTO["nodes"] = [
+      { id: "start", type: "START", position: { x: 60, y: 260 }, config: { ...defaultConfig("START"), label: "Inicio" } },
+      {
+        id: "ai_intro",
+        type: "MESSAGE",
+        position: { x: 330, y: 260 },
+        config: {
+          ...defaultConfig("MESSAGE"),
+          label: "Presentación",
+          templateIds: plan.intro.map((_, index) => templateByKey.get(`intro_${index}`)?.id).filter((id): id is string => Boolean(id)),
+        },
+      },
+      {
+        id: "ai_decision",
+        type: "DECISION",
+        position: { x: 620, y: 230 },
+        config: {
+          ...defaultConfig("DECISION"),
+          label: "Decisión principal",
+          question: plan.question,
+          options: plan.options.map((option, index) => ({ id: `ai_option_${index + 1}`, label: option.label })),
+          fallbackLabel: plan.fallback.label,
+        },
+      },
+    ];
+    const edges: FlowDiagramDTO["edges"] = [
+      { id: "ai_edge_start", source: "start", target: "ai_intro" },
+      { id: "ai_edge_intro", source: "ai_intro", target: "ai_decision" },
+    ];
+
+    plan.options.forEach((option, index) => {
+      const nodeId = `ai_branch_${index + 1}`;
+      const y = 40 + index * 190;
+      const nodeType = option.templateType === "CHECKOUT" ? "CHECKOUT" as const : "MESSAGE" as const;
+      if (nodeType === "CHECKOUT") {
+        const fields = [
+          ["cantidad", "Cantidad"],
+          ["nombre", "Nombre completo"],
+          ["modalidad", "Modalidad de entrega"],
+          ["entrega", "Dirección"],
+          ["agencia", "Agencia"],
+          ["pago", "Método de pago"],
+        ] as const;
+        const fieldIds = fields.map(([field]) => `${nodeId}_${field}`);
+        fields.forEach(([field, label], fieldIndex) => {
+          nodes.push({
+            id: fieldIds[fieldIndex],
+            type: "CHECKOUT_FIELD",
+            position: { x: 930 + fieldIndex * 270, y },
+            config: { ...defaultConfig("CHECKOUT_FIELD"), label, checkoutFields: [field] },
+          });
+          if (fieldIndex > 0) {
+            edges.push({
+              id: `ai_edge_${nodeId}_${fieldIndex}`,
+              source: fieldIds[fieldIndex - 1],
+              target: fieldIds[fieldIndex],
+            });
+          }
+        });
+        const summaryId = `${nodeId}_summary`;
+        const confirmationId = `${nodeId}_confirmation`;
+        const proofId = `${nodeId}_proof`;
+        const endId = `ai_end_${index + 1}`;
+        nodes.push(
+          { id: summaryId, type: "ORDER_SUMMARY", position: { x: 930 + fields.length * 270, y }, config: { ...defaultConfig("ORDER_SUMMARY"), label: "Resumen del pedido" } },
+          { id: confirmationId, type: "ORDER_CONFIRMATION", position: { x: 930 + (fields.length + 1) * 270, y }, config: { ...defaultConfig("ORDER_CONFIRMATION"), label: "Confirmar pedido" } },
+          { id: proofId, type: "PAYMENT_PROOF", position: { x: 930 + (fields.length + 2) * 270, y }, config: { ...defaultConfig("PAYMENT_PROOF"), label: "Comprobante de pago" } },
+          { id: endId, type: "END", position: { x: 930 + (fields.length + 3) * 270, y }, config: { ...defaultConfig("END"), label: "Continuar con BOT" } },
+        );
+        edges.push(
+          { id: `ai_edge_option_${index + 1}`, source: "ai_decision", sourceHandle: `ai_option_${index + 1}`, target: fieldIds[0] },
+          { id: `ai_edge_${nodeId}_summary`, source: fieldIds[fieldIds.length - 1], target: summaryId },
+          { id: `ai_edge_${nodeId}_confirmation`, source: summaryId, target: confirmationId },
+          { id: `ai_edge_${nodeId}_proof`, source: confirmationId, target: proofId },
+          { id: `ai_edge_end_${index + 1}`, source: proofId, target: endId },
+        );
+        return;
+      }
+      nodes.push({
+        id: nodeId,
+        type: nodeType,
+        position: { x: 930, y },
+        config: {
+          ...defaultConfig(nodeType),
+          label: option.label,
+          templateIds: [templateByKey.get(`option_${index}`)?.id].filter((id): id is string => Boolean(id)),
+        },
+      });
+      edges.push({ id: `ai_edge_option_${index + 1}`, source: "ai_decision", sourceHandle: `ai_option_${index + 1}`, target: nodeId });
+      if (option.next === "DECISION") {
+        edges.push({ id: `ai_edge_return_${index + 1}`, source: nodeId, target: "ai_decision" });
+      } else {
+        const endId = `ai_end_${index + 1}`;
+        nodes.push({ id: endId, type: "END", position: { x: 1240, y }, config: { ...defaultConfig("END"), label: "Continuar con BOT" } });
+        edges.push({ id: `ai_edge_end_${index + 1}`, source: nodeId, target: endId });
+      }
+    });
+
+    const fallbackY = 40 + plan.options.length * 190;
+    nodes.push({
+      id: "ai_fallback",
+      type: "MESSAGE",
+      position: { x: 930, y: fallbackY },
+      config: {
+        ...defaultConfig("MESSAGE"),
+        label: "Consulta libre",
+        templateIds: [templateByKey.get("fallback")?.id].filter((id): id is string => Boolean(id)),
+      },
+    });
+    nodes.push({ id: "ai_fallback_end", type: "END", position: { x: 1240, y: fallbackY }, config: { ...defaultConfig("END"), label: "Atención con BOT" } });
+    edges.push(
+      { id: "ai_edge_fallback", source: "ai_decision", sourceHandle: "fallback", target: "ai_fallback" },
+      { id: "ai_edge_fallback_end", source: "ai_fallback", target: "ai_fallback_end" },
+    );
+
+    const snapshots: Record<string, TemplateSnapshotItem> = Object.fromEntries(
+      createdTemplates.map((item) => [item.id, {
+        id: item.id,
+        name: item.name,
+        type: item.type,
+        content: item.content,
+        imageId: item.imageId,
+        mediaId: item.mediaId,
+      }]),
+    );
+
+    if (flow.publishedVersionId && draft.id === flow.publishedVersionId) {
+      const latest = await tx.salesFlowVersion.findFirst({
+        where: { flowId },
+        orderBy: { version: "desc" },
+        select: { version: true },
+      });
+      const version = await tx.salesFlowVersion.create({
+        data: {
+          tenantId: actor.tenantId,
+          flowId,
+          version: (latest?.version ?? 1) + 1,
+          nodes: nodes as unknown as Prisma.InputJsonValue,
+          edges: edges as unknown as Prisma.InputJsonValue,
+          templates: snapshots as unknown as Prisma.InputJsonValue,
+          globalFlows: {} as Prisma.InputJsonValue,
+          createdById: actor.userId,
+        },
+      });
+      await tx.salesFlow.update({ where: { id: flowId }, data: { draftVersionId: version.id, updatedById: actor.userId } });
+    } else {
+      await tx.salesFlowVersion.update({
+        where: { id: draft.id },
+        data: {
+          nodes: nodes as unknown as Prisma.InputJsonValue,
+          edges: edges as unknown as Prisma.InputJsonValue,
+          templates: snapshots as unknown as Prisma.InputJsonValue,
+          globalFlows: {} as Prisma.InputJsonValue,
+          revision: { increment: 1 },
+        },
+      });
+      await tx.salesFlow.update({ where: { id: flowId }, data: { updatedById: actor.userId } });
+    }
   }, { maxWait: 30_000, timeout: 30_000 });
 
   return getFlow(actor, flowId);

@@ -35,8 +35,10 @@ const STATUS_LABELS: Record<string, string> = {
   RESOLVED: "Resuelta",
 };
 
-export function InboxView({ conversations, detail, connection, templates, users }: Props) {
+export function InboxView({ conversations, detail: serverDetail, connection, templates, users }: Props) {
   const router = useRouter();
+  const [detail, setDetail] = useState(serverDetail);
+  const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -58,6 +60,8 @@ export function InboxView({ conversations, detail, connection, templates, users 
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const cancelRef = useRef(false);
+  const conversationRequestRef = useRef(0);
+  const messagesViewportRef = useRef<HTMLDivElement>(null);
 
   const acceptByKind: Record<typeof fileKind, string> = {
     image: "image/jpeg,image/png,image/webp,image/gif",
@@ -161,6 +165,31 @@ export function InboxView({ conversations, detail, connection, templates, users 
     return () => clearInterval(timer);
   }, [router]);
 
+  useEffect(() => {
+    setDetail(serverDetail);
+  }, [serverDetail]);
+
+  useEffect(() => {
+    if (!detail || conversations.some((conversation) => conversation.id === detail.id)) return;
+    setDetail(null);
+    setDraft("");
+    setAttachment(null);
+    setRecordedAudio(null);
+    setTemplatePanel(false);
+    window.history.replaceState(null, "", "/dashboard/conversations");
+  }, [conversations, detail]);
+
+  useEffect(() => {
+    if (!detail?.id) return;
+    const scrollToBottom = () => {
+      const viewport = messagesViewportRef.current;
+      if (viewport) viewport.scrollTop = viewport.scrollHeight;
+    };
+    scrollToBottom();
+    const frame = window.requestAnimationFrame(scrollToBottom);
+    return () => window.cancelAnimationFrame(frame);
+  }, [detail?.id, detail?.messages.length]);
+
   useEffect(() => () => {
     if (timerRef.current) window.clearInterval(timerRef.current);
     streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -193,6 +222,39 @@ export function InboxView({ conversations, detail, connection, templates, users 
       setError("No se pudo conectar con el servidor");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function openConversation(id: string) {
+    const requestId = conversationRequestRef.current + 1;
+    conversationRequestRef.current = requestId;
+    setLoadingConversationId(id);
+    setError(null);
+    window.history.pushState(null, "", `/dashboard/conversations?conversation=${encodeURIComponent(id)}`);
+
+    try {
+      let lastError = "No se pudo abrir la conversación";
+      let loaded: ConversationDetailDTO | null = null;
+      for (let attempt = 0; attempt < 2 && !loaded; attempt += 1) {
+        const response = await fetch(`/api/admin/conversations/${id}`, {
+          cache: "no-store",
+          credentials: "same-origin",
+        });
+        const data = (await response.json()) as { error?: string; conversation?: ConversationDetailDTO };
+        if (response.ok && data.conversation) {
+          loaded = data.conversation;
+        } else {
+          lastError = data.error ?? lastError;
+        }
+      }
+      if (!loaded) throw new Error(lastError);
+      if (conversationRequestRef.current === requestId) setDetail(loaded);
+    } catch (cause) {
+      if (conversationRequestRef.current === requestId) {
+        setError(cause instanceof Error ? cause.message : "No se pudo abrir la conversación");
+      }
+    } finally {
+      if (conversationRequestRef.current === requestId) setLoadingConversationId(null);
     }
   }
 
@@ -295,7 +357,12 @@ export function InboxView({ conversations, detail, connection, templates, users 
               <Link
                 key={conversation.id}
                 href={`/dashboard/conversations?conversation=${conversation.id}`}
+                onClick={(event) => {
+                  event.preventDefault();
+                  void openConversation(conversation.id);
+                }}
                 className={`block border-b border-border p-3 text-sm ${detail?.id === conversation.id ? "bg-primary-soft" : "hover:bg-background"}`}
+                aria-busy={loadingConversationId === conversation.id}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-semibold">{conversation.contactName}</span>
@@ -305,6 +372,7 @@ export function InboxView({ conversations, detail, connection, templates, users 
                 <div className="mt-1 flex items-center gap-2">
                   <span className="rounded-full bg-background px-2 py-0.5 text-[10px] text-muted">{STATUS_LABELS[conversation.status] ?? conversation.status}</span>
                   {conversation.unreadCount > 0 ? <span className="rounded-full bg-primary px-1.5 text-[10px] text-white">{conversation.unreadCount}</span> : null}
+                  {loadingConversationId === conversation.id ? <span className="text-[10px] text-muted">Abriendo…</span> : null}
                 </div>
               </Link>
             ))}
@@ -324,6 +392,9 @@ export function InboxView({ conversations, detail, connection, templates, users 
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  {detail.mode === "HUMAN" || detail.assignedTo ? (
+                    <button type="button" disabled={busy} onClick={() => post(`/api/admin/conversations/${detail.id}/action`, { action: "BOT" })} className="rounded-lg border border-primary px-3 py-1.5 text-xs font-semibold text-primary disabled:opacity-50">Activar bot</button>
+                  ) : null}
                   {detail.status === "PENDING" || !detail.assignedTo ? (
                     <button type="button" disabled={busy} onClick={() => post(`/api/admin/conversations/${detail.id}/action`, { action: "TAKE" })} className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">Tomar</button>
                   ) : null}
@@ -335,18 +406,22 @@ export function InboxView({ conversations, detail, connection, templates, users 
                 </div>
               </header>
 
-              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+              <div ref={messagesViewportRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
                 {detail.messages.length === 0 ? <p className="text-xs text-muted">Aún no hay mensajes en esta conversación.</p> : detail.messages.map((message) => (
                   <div key={message.id} className={`flex ${message.direction === "OUTBOUND" ? "justify-end" : "justify-start"}`}>
                     <div className={`max-w-[75%] rounded-xl px-3 py-2 text-sm shadow-sm ${message.direction === "OUTBOUND" ? "rounded-br-none bg-primary text-white" : "rounded-bl-none border border-border bg-surface"}`}>
                       <p className="mb-1 text-[10px] opacity-70">{message.author ?? (message.direction === "OUTBOUND" ? "Vendedor" : "Cliente")} · {new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</p>
                       {message.kind === "IMAGE" ? (
                         message.media?.status === "ready" && message.media.path ? (
-                          <ImageBubble
-                            src={`/api/admin/conversations/${detail.id}/media/${message.id}`}
-                            fileName={message.media.fileName ?? "Foto del mensaje"}
-                            onOpen={(alt) => setLightbox({ src: `/api/admin/conversations/${detail.id}/media/${message.id}`, alt })}
-                          />
+                           <ImageBubble
+                             src={`/api/admin/conversations/${detail.id}/media/${message.id}`}
+                             fileName={message.media.fileName ?? "Foto del mensaje"}
+                             onOpen={(alt) => setLightbox({ src: `/api/admin/conversations/${detail.id}/media/${message.id}`, alt })}
+                             onLoad={() => {
+                               const viewport = messagesViewportRef.current;
+                               if (viewport) viewport.scrollTop = viewport.scrollHeight;
+                             }}
+                           />
                         ) : (
                           <p className="mb-1 italic opacity-70">[Foto no disponible]</p>
                         )
@@ -379,11 +454,6 @@ export function InboxView({ conversations, detail, connection, templates, users 
                       {!message.content && !["IMAGE", "VIDEO", "AUDIO"].includes(message.kind) ? <p className="whitespace-pre-wrap">(sin texto)</p> : null}
                       <p className="mt-1 text-[10px] opacity-70">{message.status}</p>
                     </div>
-                  </div>
-                ))}
-                {detail.events.map((event) => (
-                  <div key={event.id} className="flex justify-center">
-                    <span className="rounded-full bg-surface px-3 py-1 text-[10px] text-muted">{event.description}</span>
                   </div>
                 ))}
               </div>
@@ -583,11 +653,21 @@ export function InboxView({ conversations, detail, connection, templates, users 
   );
 }
 
-function ImageBubble({ src, fileName, onOpen }: { src: string; fileName: string; onOpen: (fileName: string) => void }) {
+function ImageBubble({
+  src,
+  fileName,
+  onOpen,
+  onLoad,
+}: {
+  src: string;
+  fileName: string;
+  onOpen: (fileName: string) => void;
+  onLoad: () => void;
+}) {
   return (
     <button type="button" onClick={() => onOpen(fileName)} className="mb-1 block cursor-zoom-in" title="Ver imagen en grande">
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src={src} alt={fileName} className="max-h-64 max-w-full rounded-lg border border-border object-contain" />
+      <img src={src} alt={fileName} onLoad={onLoad} className="max-h-64 max-w-full rounded-lg border border-border object-contain" />
     </button>
   );
 }

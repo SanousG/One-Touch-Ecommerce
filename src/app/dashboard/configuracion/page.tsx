@@ -3,14 +3,16 @@ import { requireUser } from "@/lib/auth/session";
 import { listCategories, requireCatalogContext } from "@/lib/catalog/service";
 import { listTemplateTypes } from "@/lib/flows/service";
 import { getActiveTenantSettings } from "@/lib/tenants/service";
+import { getActiveTenantCheckoutSettings } from "@/lib/tenants/checkout-settings";
 import { listConnections, providerCatalog } from "@/lib/whatsapp/service";
 
 export const dynamic = "force-dynamic";
 
 export default async function ConfiguracionPage() {
   const [user, catalogActor] = await Promise.all([requireUser(), requireCatalogContext()]);
-  const [settings, categories, templateTypes, connections] = await Promise.all([
+  const [settings, checkoutSettings, categories, templateTypes, connections] = await Promise.all([
     getActiveTenantSettings(user.id),
+    getActiveTenantCheckoutSettings(user.id),
     listCategories(catalogActor),
     listTemplateTypes(catalogActor),
     listConnections(catalogActor),
@@ -34,6 +36,7 @@ export default async function ConfiguracionPage() {
       </div>
       <ConfigurationCards
         settings={settings}
+        checkoutSettings={checkoutSettings}
         categories={categories}
         templateTypes={templateTypes}
         connection={connection}

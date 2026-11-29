@@ -179,6 +179,132 @@ Se agregó la opción **«Conectar con QR»** en `/dashboard/configuracion/whats
 - El borrado también intenta eliminar la sesión en WasenderAPI mediante `DELETE /api/whatsapp-sessions/{id}` (método opcional `deleteSession` del proveedor, con el PAT solo en servidor). Si la eliminación remota falla, el borrado local continúa para no dejar la conexión atascada. Se agregó `deleteWasenderSession` en `sessions.ts`.
 - **Limpieza real ejecutada:** se eliminó la sesión huérfana `134775` («Ecommerce - Yeltsin», `logged_out`) que quedó en Wasender tras borrar su conexión local. Respuesta HTTP 204; verificado que ya no aparece.
 - **Renovación de QR:** se agregó el botón **«Generar nuevo QR»** en el modal de vinculación, que llama a `POST /api/admin/whatsapp/sessions/[id]/regenerate`. El proveedor ejecuta `POST /api/whatsapp-sessions/{id}/restart` (respaldos: `connect`, `qr-code`, `qr`, `qrcode`) y devuelve un QR fresco convertido a PNG local. Para recuperar el modal de una conexión pendiente tras recargar la página, se agregó el botón **«Ver QR»** en la tarjeta de cada conexión no conectada. El polling conserva el QR mostrado si el proveedor no devuelve uno nuevo de inmediato.
+### BX. Múltiples datos por bloque de checkout
+
+`CHECKOUT_FIELD` permite seleccionar uno o varios datos en orden. El runtime conserva `blockFields` y `pendingField`, pregunta cada valor por separado dentro del mismo nodo y avanza únicamente cuando todos quedaron completos. Dirección y agencia se omiten automáticamente cuando no corresponden. Los diagramas con un campo por nodo conservan exactamente su comportamiento.
+
+### BW. Nodos visuales para checkout
+
+Se agregaron tipos de bloque reales `CHECKOUT_FIELD`, `ORDER_SUMMARY`, `ORDER_CONFIRMATION` y `PAYMENT_PROOF`. Los campos cantidad, nombre, modalidad, dirección, agencia y pago se representan como nodos separados y conectables; el generador IA construye la cadena completa antes del resumen, confirmación y comprobante. El bloque `CHECKOUT` heredado conserva su comportamiento de plantilla para no cambiar la semántica de diagramas anteriores.
+
+### BV. Checkout en pasos individuales
+
+El bloque `CHECKOUT` dejó de enviar la plantilla con todos los campos y el resumen de opciones en un solo turno. Ahora conserva `pendingField` y pregunta secuencialmente cantidad, nombre, modalidad, dirección, agencia condicional y pago. Producto, variante y teléfono se reutilizan del contexto. El inspector y la tarjeta muestran esta secuencia; cada respuesta corta se interpreta según la pregunta activa.
+
+### BU. Agencias, pagos y adelanto configurable
+
+Configuración incorpora agencias activas por nombre, métodos digitales y adelanto de contraentrega fijo o porcentual. El checkout trata Lima como delivery, exige agencia para provincia, calcula el pago requerido y crea el pedido `CHATBOT` pendiente sin reservar stock. La foto entrante se adjunta como comprobante privado; al verificarla manualmente se vuelve a comprobar disponibilidad y recién entonces se reserva stock. Yape, Plin, transferencias y otros métodos se administran por tenant.
+
+### BT. Checkout conversacional con confirmación
+
+El bloque `CHECKOUT` es ahora operativo y reutilizable. Conserva estado en `Conversation.context.flow.checkout`, extrae respuestas en lenguaje natural o listas numeradas con OpenAI, usa el teléfono y variante del contexto, pregunta únicamente datos faltantes, valida stock, presenta un resumen y espera `CONFIRMAR`, `MODIFICAR` o `CANCELAR`. Solo al confirmar crea un pedido `CHATBOT` idempotente, reserva stock mediante `createOrder` y comunica el número del pedido. Los envíos sin tarifa conocida quedan con costo por confirmar.
+
+### BS. Entrega completa de plantillas multimedia
+
+Imágenes, videos y audios usan ahora una espera ampliada para iniciar y completar transacciones en Supabase. El motor conserva en cada frame el índice de la siguiente plantilla pendiente, reintenta fallos transitorios de inicio de transacción y solo avanza al siguiente nodo cuando todas las plantillas del bloque quedaron encoladas. Así un bloque de tres plantillas no continúa silenciosamente a la decisión si falló la tercera.
+
+### BR. Fallback numérico y reingreso semántico a ramas
+
+Los números enteros fuera del rango mostrado ejecutan directamente la conexión `fallback`, incluyendo su bloque “Opción no válida”, sin consultar a IA. Al terminar un flujo, un mensaje posterior puede reingresar semánticamente a la rama publicada correspondiente: expresiones como “información”, “cuánto cuesta” o “lo quiero” se clasifican contra las opciones de todos los nodos de decisión y continúan desde el bloque destino, sin repetir la presentación desde `START`. Además, los ecos salientes de Wasender ya no sobrescriben `context.flow` con una lectura obsoleta y dos eventos simultáneos reutilizan la conversación creada por el primero en lugar de fallar por clave única.
+
+### BQ. Entrega resiliente de opciones del flujo
+
+El envío de texto amplía la espera de transacciones interactivas para tolerar la latencia y contención de Supabase. Los nodos `DECISION` reintentan hasta tres veces el mensaje de pregunta y opciones. El runtime solo cambia a `WAITING_DECISION` después de encolarlo correctamente; si todos los intentos fallan, conserva el nodo como `ACTIVE` para no dejar al cliente esperando una pregunta que nunca recibió.
+
+### BP. Sincronización remota del webhook Wasender
+
+Se detectó que la variable local apuntaba al túnel actual, pero la sesión remota de Wasender conservaba otra URL y ejecutaba una instancia antigua contra la misma base Supabase. La sesión fue actualizada y verificada mediante la API oficial. Además, `Verificar conexión` sincroniza desde ahora `webhook_url`, eventos habilitados y filtros antes de comprobar el estado, evitando que futuros cambios de túnel dejen activo un destino obsoleto.
+
+### BO. Limpieza visual de conversaciones eliminadas
+
+La bandeja descarta ahora el detalle seleccionado cuando una actualización del servidor ya no contiene esa conversación. También limpia el borrador, adjuntos, audio, panel de plantillas y el parámetro `conversation` de la URL, evitando que una pestaña abierta siga mostrando mensajes eliminados de la base de datos.
+
+### BN. Interpretación semántica de respuestas en decisiones
+
+El motor de decisiones mantiene la resolución inmediata por número o etiqueta exacta, pero cuando no encuentra coincidencia consulta a OpenAI con la pregunta, opciones y últimos 10 mensajes. La IA interpreta sinónimos, errores, frases incompletas y lenguaje coloquial, y devuelve exclusivamente un ID permitido. Si la intención sigue siendo ambigua, genera una pregunta breve de aclaración y conserva el flujo en `WAITING_DECISION`; no ejecuta el fallback ni reinicia el flujo. Si OpenAI no está disponible, el fallback configurado continúa siendo la degradación segura.
+
+### BM. Campos amplios en la configuración del flujo IA
+
+Los campos `¿Qué debe lograr este flujo?` y `Condiciones e información adicional` del modal de diseño con IA tienen ahora mayor altura inicial, padding apropiado para texto multilínea y continúan permitiendo redimensionamiento vertical.
+
+### BL. Landing pública independiente de la visibilidad del catálogo
+
+Publicar una landing ahora basta para que su URL directa funcione, aunque el producto permanezca en borrador o esté oculto del catálogo general. Los productos archivados continúan bloqueados. La superficie pública de archivos también permite imágenes de productos vinculados a una landing publicada, sin abrir imágenes de borradores que no tengan una publicación explícita. La tienda, páginas generales de producto y carrito mantienen sus reglas de producto activo y visible.
+
+### BK. Multimedia visible en el preview privado
+
+La vista previa privada puede mostrar landings de productos en borrador u ocultos. Sus imágenes se estaban resolviendo mediante `/api/images`, endpoint que por seguridad solo sirve archivos de productos activos y visibles, por lo que aparecían rotas. `getLandingPreview` transforma ahora la galería y portada a las rutas administrativas autenticadas; la landing pública mantiene las rutas públicas y sus restricciones.
+
+### BJ. Descripción resoluble al crear landings
+
+El modal `Nueva landing` incluye ahora la descripción pública requerida, precargada desde el producto seleccionado cuando existe, editable entre 10 y 600 caracteres y con contador. El servicio acepta este valor y solo recurre a la descripción del producto cuando no se envía uno. También se movió la generación del slug fuera de la transacción de escritura para evitar bloqueos por consultas del cliente global dentro de una transacción interactiva.
+
+### BI. Modal de producto sin desplazamiento horizontal
+
+El desplazamiento para pantallas pequeñas se movió del panel interior al fondo del diálogo. Esto evita que los tooltips absolutos amplíen el ancho desplazable y elimina la barra horizontal inferior, manteniendo desplazamiento vertical cuando la altura disponible es reducida.
+
+### BH. Ayudas contextuales como tooltips
+
+Las explicaciones del formulario `Nuevo producto` dejaron de ocupar espacio permanente debajo de los controles. Cada campo muestra ahora un ícono de ayuda junto a su etiqueta y el consejo aparece como tooltip al pasar el cursor o enfocar el ícono con teclado. La ayuda de la portada se separó del selector para que consultar el tooltip no abra accidentalmente el explorador de archivos.
+
+### BG. Ayudas de campos y creación estable de productos
+
+El modal `Nuevo producto` muestra ahora una explicación y un ejemplo en cada campo, incluyendo la finalidad de categoría, variante, SKU, descripción y formatos permitidos para portada. El diálogo admite desplazamiento en pantallas pequeñas. También se corrigió el timeout que impedía crear productos: las consultas para generar slug y SKU se ejecutaban con el cliente global dentro de una transacción interactiva y podían bloquearla hasta expirar; ahora se resuelven antes de abrir la escritura transaccional.
+
+### BF. Vista previa y aplicación segura del flujo generado
+
+El diseño con IA ahora funciona en dos pasos. La primera solicitud solo genera una propuesta validada y no escribe plantillas ni modifica el diagrama. El modal muestra el resumen de bloques, ramas y plantillas, permite editar nombres, textos, pregunta, opciones, fallback y multimedia disponible. Al confirmar `Aplicar flujo`, el servidor vuelve a validar el plan, crea las plantillas dentro de una transacción, sustituye las claves temporales por IDs reales y las asocia a los bloques del nuevo borrador. Cancelar o volver desde la vista previa no deja plantillas huérfanas.
+
+### BE. Diseño completo de flujos con IA
+
+El editor de flujos de producto incorpora `Diseñar con IA`. El modal solicita objetivo, condiciones adicionales, tono, nivel de detalle y autorización para usar imagen/video. OpenAI recibe los datos reales del producto (descripción, variantes, precio y stock) y devuelve un plan comercial estructurado. El servidor crea las plantillas, asigna multimedia disponible, compila IDs y handles seguros, genera ramas de mensaje/checkout/fallback, conexiones y posiciones, y reemplaza únicamente el borrador. La versión publicada permanece intacta hasta la publicación manual.
+
+### BD. IDs únicos para opciones y fallback
+
+Se encontró que la configuración inicial histórica usaba el ID reservado `fallback` tanto para la tercera opción como para la salida de respuesta no reconocida. Aunque ambos círculos se dibujaban separados, React Flow conectaba desde el primero. Los nodos nuevos usan `option_3`; al leer diagramas antiguos se renombra automáticamente la opción heredada y se migra su primera conexión, dejando `fallback` exclusivamente para la rama no reconocida.
+
+### BC. Handles de Decisión alineados con su rama
+
+Las salidas del nodo Decisión usaban posiciones verticales calculadas con una altura fija. Al crecer el contenido, el círculo mostrado junto al fallback podía corresponder geométricamente a otra opción. Cada `Handle` ahora se renderiza dentro de la fila de su opción y el fallback tiene su propio handle anclado a su etiqueta; también se eliminó el recorte del área clicable.
+
+### BB. Duplicación de flujos
+
+La lista de Flujos de venta incorpora la acción `Duplicar`. La copia conserva nodos, conexiones, posiciones, plantillas y snapshots de flujos globales, pero siempre nace como borrador independiente (versión 1) y no altera ni copia el estado publicado del original. Para respetar la regla de un flujo principal por producto, el diálogo permite duplicar hacia otro producto que todavía no tenga flujo o crear un flujo global reutilizable con nombre propio.
+
+### BA. Persistencia de la organización visual del diagrama
+
+El editor enviaba al backend la posición original almacenada dentro de `data.node`, aunque React Flow mantenía las coordenadas arrastradas en `node.position`. El guardado ahora serializa explícitamente las coordenadas actuales de cada bloque. Al volver a abrir el flujo se conserva la distribución visual elegida por el usuario.
+
+### AZ. Salida visual para fallback de Decisión
+
+El editor exigía conectar el handle `fallback` para publicar, pero el nodo Decisión no lo renderizaba. Se añadió la fila visual con la etiqueta configurada de respuesta no reconocida y un punto lateral independiente con id `fallback`, permitiendo conectarlo normalmente al bloque de consulta libre.
+
+### AY. BOT predeterminado y enrutamiento inteligente a flujos
+
+Toda conversación nueva o reabierta por el cliente inicia en modo `BOT` y sin asignación humana. Antes de generar una respuesta libre, OpenAI clasifica la intención contra los productos que tienen un flujo publicado. Si identifica una intención clara de compra, fija el producto en el contexto y entrega el control al motor visual; el diagrama siempre tiene prioridad y evita respuestas duplicadas. Los saludos, preguntas generales o mensajes ambiguos continúan con el asistente conversacional. La detección directa por SKU sigue siendo prioritaria y no consume una clasificación adicional.
+
+Por solicitud del usuario se reinició la bandeja: se eliminaron 3 conversaciones, 16 mensajes, 13 eventos internos y 8 filas salientes asociadas. El borrado fue únicamente sobre conversaciones; pedidos, catálogo, flujos, plantillas, conexión y almacenamiento se conservaron.
+
+### AX. Bot OpenAI para continuidad automática
+
+Se incorporó OpenAI mediante la API `Responses`, usando exclusivamente variables privadas de servidor (`AI_PROVIDER`, `OPENAI_API_KEY`, `OPENAI_MODEL`). Las credenciales fueron transferidas desde el proyecto de referencia sin imprimir sus valores.
+
+- El flujo determinista tiene prioridad: mientras inicia, envía plantillas o espera una decisión, OpenAI no duplica la respuesta.
+- Una vez terminado el flujo (o si no existe uno aplicable), OpenAI responde a los siguientes mensajes mientras la conversación siga sin asignar y no esté resuelta.
+- Usa los últimos 24 mensajes y el catálogo activo: producto, variante, SKU, precio y stock disponible.
+- Debe responder en español, breve para WhatsApp, no inventar datos y pedir una aclaración cuando falte información.
+- Al tomar o asignar una conversación, el modo cambia a `HUMAN` y el bot deja de contestar.
+- La bandeja incluye `Activar bot` para devolver al asistente una conversación previamente tomada; elimina la asignación humana y cambia el modo a `BOT`.
+- Las respuestas se encolan en `OutboundMessage`; no se envían directamente desde el webhook.
+
+### AW. Historial abre en el mensaje más reciente
+
+Al abrir o cambiar de conversación, el viewport del historial ahora baja automáticamente al último mensaje. También reajusta el scroll al terminar de cargar las imágenes. Los eventos internos de auditoría (`Mensaje/Imagen/Audio/Video encolado`, creación, asignación, etc.) dejaron de renderizarse como burbujas en el chat; continúan almacenados internamente.
+
+### AV. Navegación robusta entre conversaciones
+
+Se corrigió el caso local donde, después de suspender o reiniciar la PC, al hacer clic en un chat el panel no cambiaba. Los logs mostraban una lectura de sesión fallida por una conexión PostgreSQL terminada. El inbox ahora abre el detalle directamente desde `/api/admin/conversations/[id]`, actualiza el panel sin depender de un render completo de la página, muestra `Abriendo…` y reintenta una vez ante un fallo transitorio. La URL se mantiene sincronizada para poder recargar o compartir el chat seleccionado. Build de Docker y TypeScript OK.
+
 ### AU. Estado «Publicado» se actualiza sin recargar
 
 El usuario reportó que al publicar debía recargar para ver el cambio. El editor mostraba el estado desde la prop `flow` del servidor. Se añadió estado local (`published`, `hasUnpublishedChanges`) actualizado con la respuesta de guardar/publicar y `router.refresh()` en ambas acciones. `lint`, `typecheck`, `build` y Docker OK.

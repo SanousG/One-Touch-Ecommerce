@@ -374,7 +374,7 @@ async function uniqueSlug(tenantId: string, preferred: string): Promise<string> 
 
 export async function createLanding(
   actor: Actor,
-  input: { productId?: unknown; slug?: unknown; headline?: unknown; design?: unknown },
+  input: { productId?: unknown; slug?: unknown; headline?: unknown; summary?: unknown; design?: unknown },
 ): Promise<LandingDTO> {
   assertLandingManager(actor.role);
   if (typeof input.productId !== "string" || !input.productId) {
@@ -398,17 +398,21 @@ export async function createLanding(
   // Los campos opcionales llegan como string vacío desde el formulario: se tratan
   // como "no proporcionados" para usar los valores por defecto del producto.
   const headline = asText(input.headline) || product.name;
-  const content = validateContent({ headline, summary: product.description ?? "", design: input.design }, {
+  const summary = asText(input.summary) || asText(product.description);
+  if (!summary) {
+    throw new LandingValidationError("Escriba una descripción de al menos 10 caracteres para crear la landing");
+  }
+  const content = validateContent({ headline, summary, design: input.design }, {
     headline,
-    summary: product.description ?? "",
+    summary,
     heroImageId: null,
     benefits: [],
     faqs: [],
     design: DEFAULT_LANDING_DESIGN,
   });
+  const slug = await uniqueSlug(actor.tenantId, asText(input.slug) || product.slug);
 
   const landingId = await getPrisma().$transaction(async (tx) => {
-    const slug = await uniqueSlug(actor.tenantId, asText(input.slug) || product.slug);
     const landing = await tx.landing.create({
       data: {
         tenantId: actor.tenantId,
@@ -434,7 +438,7 @@ export async function createLanding(
     });
     await tx.landing.update({ where: { id: landing.id }, data: { draftVersionId: version.id } });
     return landing.id;
-  });
+  }, { maxWait: 30_000, timeout: 30_000 });
 
   return getLanding(actor, landingId);
 }
@@ -544,18 +548,33 @@ export async function getLandingPreview(actor: Actor, landingId: string) {
   if (!landing.draft) throw new LandingNotFoundError();
   // La vista previa es privada: debe funcionar aunque el producto aún no esté
   // visible en la tienda pública.
-  const product = await getStoreProduct(actor.tenantId, landing.product.slug, { includeInvisible: true });
+  const product = await getStoreProduct(actor.tenantId, landing.product.slug, {
+    includeInvisible: true,
+    includeDraft: true,
+  });
   const tenant = await getPrisma().tenant.findFirst({
     where: { id: actor.tenantId },
     select: { id: true, name: true, slug: true, whatsappPhone: true },
   });
   if (!tenant || !product) throw new LandingNotFoundError();
+  // El preview admite productos en borrador o todavía ocultos. Sus archivos no
+  // pueden usar /api/images, porque esa superficie pública exige ACTIVE +
+  // storeVisible. La ruta administrativa conserva la autorización del preview.
+  const previewImages = product.images.map((image) => ({
+    ...image,
+    url: `/api/admin/products/images/${image.id}/file`,
+  }));
+  const previewProduct: StoreProductDTO = {
+    ...product,
+    images: previewImages,
+    coverUrl: previewImages[0]?.url ?? null,
+  };
   return {
     tenant: {
       ...tenant,
       whatsappPhone: await resolveStoreWhatsappPhone(tenant.id, tenant.whatsappPhone),
     } as StoreTenantDTO,
-    product,
+    product: previewProduct,
     content: toVersionDTO(landing.draft),
     landing,
   };
@@ -573,9 +592,14 @@ export async function getPublishedLanding(tenantSlug: string, landingSlug: strin
     include: { published: true, product: { select: { slug: true, status: true, storeVisible: true } } },
   });
   if (!landing?.publishedVersionId || !landing.published) return null;
-  if (landing.product.status !== "ACTIVE" || !landing.product.storeVisible) return null;
+  if (landing.product.status === "ARCHIVED") return null;
 
-  const product = await getStoreProduct(tenant.id, landing.product.slug);
+  // Publicar una landing es una decisión explícita de compartir esa página.
+  // El producto puede permanecer oculto del catálogo general sin provocar 404.
+  const product = await getStoreProduct(tenant.id, landing.product.slug, {
+    includeInvisible: true,
+    includeDraft: true,
+  });
   if (!product) return null;
 
   return {
@@ -606,4 +630,3 @@ export function buildLandingWhatsappUrl(tenant: StoreTenantDTO, product: StorePr
   if (!tenant.whatsappPhone) throw new ForbiddenError("WhatsApp no configurado");
   return whatsappUrl(tenant.whatsappPhone, buildLandingWhatsappMessage(tenant, product));
 }
-

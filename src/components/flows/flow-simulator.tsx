@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Icon } from "@/components/ui/icon";
+import { BLOCK_LABELS } from "@/lib/flows/types";
 import type {
   FlowDiagramDTO,
   FlowNodeDTO,
@@ -165,7 +166,7 @@ function NodePreview({
           </div>
         ))}
         {node.type === "CHECKOUT" ? (
-          <p className="text-[11px] text-amber-700">Mostrar la plantilla no confirma una venta ni crea un pedido.</p>
+          <p className="text-[11px] text-amber-700">En ejecución: solicita agencia y pago, calcula adelanto, recibe comprobante y espera validación manual.</p>
         ) : null}
         <button type="button" onClick={() => move()} className="self-start rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white">Continuar</button>
       </div>
@@ -177,6 +178,26 @@ function NodePreview({
       <div className="flex flex-col gap-2">
         <p className="text-sm font-semibold">{node.config.label}</p>
         <button type="button" onClick={() => move()} className="self-start rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white">Ejecutar flujo global</button>
+      </div>
+    );
+  }
+
+  if (node.type === "CHECKOUT_FIELD") {
+    return (
+      <div className="flex flex-col gap-2">
+        <p className="text-sm font-semibold">{node.config.label}</p>
+        <p className="text-xs text-muted">Solicita: {node.config.checkoutFields[0] || "campo sin configurar"}</p>
+        <button type="button" onClick={() => move()} className="self-start rounded-lg bg-orange-500 px-3 py-2 text-xs font-semibold text-white">Responder y continuar</button>
+      </div>
+    );
+  }
+
+  if (node.type === "ORDER_SUMMARY" || node.type === "ORDER_CONFIRMATION" || node.type === "PAYMENT_PROOF") {
+    return (
+      <div className="flex flex-col gap-2">
+        <p className="text-sm font-semibold">{node.config.label}</p>
+        <p className="text-xs text-muted">{BLOCK_LABELS[node.type]}</p>
+        <button type="button" onClick={() => move()} className="self-start rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white">Continuar</button>
       </div>
     );
   }

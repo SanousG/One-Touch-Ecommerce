@@ -120,6 +120,7 @@ function CreateLandingDialog({ products, onClose }: { products: ProductDTO[]; on
   const [productId, setProductId] = useState(products[0]?.id ?? "");
   const [slug, setSlug] = useState("");
   const [headline, setHeadline] = useState("");
+  const [summary, setSummary] = useState(products[0]?.description ?? "");
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -135,6 +136,7 @@ function CreateLandingDialog({ products, onClose }: { products: ProductDTO[]; on
           productId,
           ...(slug.trim() ? { slug: slug.trim() } : {}),
           ...(headline.trim() ? { headline: headline.trim() } : {}),
+          summary: summary.trim(),
         }),
       });
       const data = (await response.json()) as { error?: string; landing?: { id: string } };
@@ -149,12 +151,20 @@ function CreateLandingDialog({ products, onClose }: { products: ProductDTO[]; on
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" onClick={onClose}>
-      <form onSubmit={submit} onClick={(event) => event.stopPropagation()} className="w-full max-w-lg space-y-3 rounded-xl border border-border bg-surface p-6 shadow-xl">
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-x-hidden overflow-y-auto bg-slate-900/40 p-4" onClick={onClose}>
+      <form onSubmit={submit} onClick={(event) => event.stopPropagation()} className="my-auto w-full max-w-lg space-y-3 rounded-xl border border-border bg-surface p-6 shadow-xl">
         <h2 className="text-lg font-semibold">Nueva landing</h2>
         <label className="flex flex-col gap-1.5">
           <span className="text-xs font-medium text-muted">Producto</span>
-          <select value={productId} onChange={(event) => setProductId(event.target.value)} className={inputClass}>
+          <select
+            value={productId}
+            onChange={(event) => {
+              const nextProduct = products.find((product) => product.id === event.target.value);
+              setProductId(event.target.value);
+              setSummary(nextProduct?.description ?? "");
+            }}
+            className={inputClass}
+          >
             {products.map((product) => <option key={product.id} value={product.id}>{product.name}</option>)}
           </select>
         </label>
@@ -168,10 +178,24 @@ function CreateLandingDialog({ products, onClose }: { products: ProductDTO[]; on
           <input value={headline} onChange={(event) => setHeadline(event.target.value)} placeholder="Ej. Mouse Logitech X2 con envío gratis" className={inputClass} />
           <span className="text-[11px] text-muted">Es el texto grande que verá el cliente. Si lo dejas vacío, se usa el nombre del producto.</span>
         </label>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-xs font-medium text-muted">Descripción de la landing</span>
+          <textarea
+            required
+            minLength={10}
+            maxLength={600}
+            rows={4}
+            value={summary}
+            onChange={(event) => setSummary(event.target.value)}
+            placeholder="Describe el producto y sus principales características para el cliente."
+            className={`${inputClass} h-auto min-h-24 resize-y py-2`}
+          />
+          <span className="text-right text-[11px] text-muted">{summary.length}/600 caracteres</span>
+        </label>
         {error ? <p role="alert" className="text-sm text-red-700">{error}</p> : null}
         <div className="flex justify-end gap-2 pt-2">
           <button type="button" onClick={onClose} className="rounded-lg border border-border px-4 py-2 text-sm">Cancelar</button>
-          <button type="submit" disabled={saving || !productId} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
+          <button type="submit" disabled={saving || !productId || summary.trim().length < 10} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
             {saving ? "Creando…" : "Crear landing"}
           </button>
         </div>

@@ -1,5 +1,6 @@
 import { whatsappErrorResponse } from "@/lib/whatsapp/http";
 import {
+  activateConversationBot,
   assignConversation,
   getApiInboxActor,
   resolveConversation,
@@ -17,6 +18,7 @@ export async function POST(request: Request, { params }: Context) {
     if (action === "TAKE") return Response.json({ conversation: await takeConversation(actor, id) });
     if (action === "RESOLVE") return Response.json({ conversation: await resolveConversation(actor, id) });
     if (action === "REOPEN") return Response.json({ conversation: await resolveConversation(actor, id, true) });
+    if (action === "BOT") return Response.json({ conversation: await activateConversationBot(actor, id) });
     if (action === "ASSIGN") {
       const userId = typeof body?.userId === "string" ? body.userId : "";
       if (!userId) return Response.json({ error: "Usuario no válido" }, { status: 400 });

@@ -263,7 +263,7 @@ export async function createOrder(
   actor: Actor,
   input: CreateOrderInput,
   idempotencyKey?: string,
-  context?: { conversationId?: string },
+  context?: { conversationId?: string; origin?: "MANUAL" | "CHATBOT"; reserveStock?: boolean },
 ): Promise<OrderDTO> {
   assertOrderManager(actor.role);
   if (!Array.isArray(input.items) || input.items.length === 0) throw new CommerceError("El pedido necesita al menos un producto", 400);
@@ -357,7 +357,7 @@ export async function createOrder(
       data: {
         tenantId: actor.tenantId,
         orderNumber,
-        origin: "MANUAL",
+        origin: context?.origin ?? "MANUAL",
         customerName,
         customerPhone,
         deliveryMode,
@@ -379,32 +379,34 @@ export async function createOrder(
 
     await tx.orderItem.createMany({ data: lineData.map((line) => ({ ...line, orderId: order.id })) });
 
-    for (const item of normalized) {
-      await tx.productVariant.update({
-        where: { id: item.variantId },
-        data: { stockReserved: { increment: item.quantity } },
-      });
-      await tx.stockReservation.create({
-        data: {
-          tenantId: actor.tenantId,
-          orderId: order.id,
-          variantId: item.variantId,
-          quantity: item.quantity,
-        },
-      });
-      await tx.inventoryMovement.create({
-        data: {
-          tenantId: actor.tenantId,
-          variantId: item.variantId,
-          delta: 0,
-          previousPhysical: byId.get(item.variantId)!.stockPhysical,
-          newPhysical: byId.get(item.variantId)!.stockPhysical,
-          reason: "OTHER",
-          note: `Reserva por pedido #${orderNumber}`,
-          reference: `ORDER-${orderNumber}`,
-          createdById: actor.userId,
-        },
-      });
+    if (context?.reserveStock !== false) {
+      for (const item of normalized) {
+        await tx.productVariant.update({
+          where: { id: item.variantId },
+          data: { stockReserved: { increment: item.quantity } },
+        });
+        await tx.stockReservation.create({
+          data: {
+            tenantId: actor.tenantId,
+            orderId: order.id,
+            variantId: item.variantId,
+            quantity: item.quantity,
+          },
+        });
+        await tx.inventoryMovement.create({
+          data: {
+            tenantId: actor.tenantId,
+            variantId: item.variantId,
+            delta: 0,
+            previousPhysical: byId.get(item.variantId)!.stockPhysical,
+            newPhysical: byId.get(item.variantId)!.stockPhysical,
+            reason: "OTHER",
+            note: `Reserva por pedido #${orderNumber}`,
+            reference: `ORDER-${orderNumber}`,
+            createdById: actor.userId,
+          },
+        });
+      }
     }
 
     await tx.orderEvent.create({
@@ -412,13 +414,15 @@ export async function createOrder(
         tenantId: actor.tenantId,
         orderId: order.id,
         type: "CREATED",
-        description: `Pedido #${orderNumber} confirmado; ${normalized.length} línea(s), ${normalized.reduce((sum, item) => sum + item.quantity, 0)} unidad(es) reservadas.`,
+        description: context?.reserveStock === false
+          ? `Pedido #${orderNumber} creado pendiente de validación de pago; aún no reserva stock.`
+          : `Pedido #${orderNumber} confirmado; ${normalized.length} línea(s), ${normalized.reduce((sum, item) => sum + item.quantity, 0)} unidad(es) reservadas.`,
         createdById: actor.userId,
       },
     });
 
     return order.id;
-  });
+  }, { maxWait: 15_000, timeout: 30_000 });
 
   return getOrder(actor, orderId);
 }
@@ -486,6 +490,48 @@ export async function verifyAdvance(
   const fullyPaid = !order.requiresAdvance || newPaid.gte(order.advanceRequired);
 
   await getPrisma().$transaction(async (tx) => {
+    if (fullyPaid) {
+      const existingReservations = await tx.stockReservation.count({
+        where: { orderId, tenantId: actor.tenantId, status: "ACTIVE" },
+      });
+      if (existingReservations === 0) {
+        for (const item of order.items) {
+          const locked = await tx.$queryRaw<{ stockPhysical: number; stockReserved: number }[]>`
+            SELECT "stockPhysical", "stockReserved" FROM product_variants
+            WHERE id = ${item.variantId} AND "tenantId" = ${actor.tenantId} FOR UPDATE
+          `;
+          const stock = locked[0];
+          if (!stock || stock.stockPhysical - stock.stockReserved < item.quantity) {
+            throw new CommerceConflictError(`Stock insuficiente para ${item.sku} al validar el pago`);
+          }
+          await tx.productVariant.update({
+            where: { id: item.variantId },
+            data: { stockReserved: { increment: item.quantity } },
+          });
+          await tx.stockReservation.create({
+            data: {
+              tenantId: actor.tenantId,
+              orderId,
+              variantId: item.variantId,
+              quantity: item.quantity,
+            },
+          });
+          await tx.inventoryMovement.create({
+            data: {
+              tenantId: actor.tenantId,
+              variantId: item.variantId,
+              delta: 0,
+              previousPhysical: stock.stockPhysical,
+              newPhysical: stock.stockPhysical,
+              reason: "OTHER",
+              note: `Reserva al validar adelanto del pedido #${order.orderNumber}`,
+              reference: `ORDER-${order.orderNumber}`,
+              createdById: actor.userId,
+            },
+          });
+        }
+      }
+    }
     await tx.paymentVoucher.update({
       where: { id: voucher.id },
       data: {

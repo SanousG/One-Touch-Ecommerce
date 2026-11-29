@@ -8,6 +8,7 @@ import type { CatalogActor } from "../catalog/service";
 import { decryptSecret, encryptSecret } from "./crypto";
 import { toQrImage } from "./qr-image";
 import { getProvider, listProviders, requireProvider } from "./registry";
+import { updateWasenderSessionWebhook } from "./providers/wasender/sessions";
 import type { ConnectionCredentials } from "./types";
 
 export class WhatsAppError extends Error {
@@ -337,6 +338,10 @@ export async function verifyConnection(actor: CatalogActor, id: string): Promise
   const externalId = row.externalSessionId ?? credentials.sessionId;
 
   try {
+    const currentWebhookUrl = webhookUrlFor(row.webhookId);
+    if (row.provider === "WASENDER" && externalId && currentWebhookUrl) {
+      await updateWasenderSessionWebhook(externalId, currentWebhookUrl);
+    }
     // El número de la sesión es la fuente correcta; /api/user da el de la cuenta Wasender.
     let sessionPhone: string | null = null;
     if (provider.getQrSession && externalId) {

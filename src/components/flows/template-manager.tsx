@@ -52,6 +52,8 @@ export function TemplateManager({
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TemplateDTO | null>(null);
 
   function close() {
     if (newMediaId) {
@@ -155,6 +157,25 @@ export function TemplateManager({
     }
   }
 
+  async function remove(template: TemplateDTO) {
+    setDeletingId(template.id);
+    setError(null);
+    try {
+      const response = await fetch(`/api/admin/templates/${template.id}`, { method: "DELETE" });
+      const data = (await response.json()) as { error?: string };
+      if (!response.ok) {
+        setError(data.error ?? "No se pudo eliminar la plantilla");
+        return;
+      }
+      setDeleteTarget(null);
+      router.refresh();
+    } catch {
+      setError("No se pudo conectar con el servidor");
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
   return (
@@ -168,6 +189,8 @@ export function TemplateManager({
           <Icon name="plus" size={17} /> Nueva plantilla
         </button>
       </div>
+
+      {error && !editing ? <p role="alert" className="text-sm text-red-700">{error}</p> : null}
 
       {templates.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border bg-surface px-6 py-14 text-center">
@@ -206,9 +229,23 @@ export function TemplateManager({
                       </span>
                     </td>
                     <td className="px-5 py-3 text-right">
-                      <button type="button" onClick={() => open(template)} className="rounded-lg p-1.5 text-muted hover:bg-background hover:text-primary" title="Editar plantilla">
-                        <Icon name="edit" size={17} />
-                      </button>
+                      <div className="inline-flex items-center gap-1">
+                        <button type="button" onClick={() => open(template)} disabled={deletingId !== null} className="rounded-lg p-1.5 text-muted hover:bg-background hover:text-primary disabled:opacity-50" title="Editar plantilla">
+                          <Icon name="edit" size={17} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setError(null);
+                            setDeleteTarget(template);
+                          }}
+                          disabled={deletingId !== null}
+                          className="rounded-lg p-1.5 text-muted hover:bg-background hover:text-red-700 disabled:opacity-50"
+                          title={deletingId === template.id ? "Eliminando plantilla" : "Eliminar plantilla"}
+                        >
+                          <Icon name="trash" size={17} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -322,6 +359,73 @@ export function TemplateManager({
               </div>
             </div>
           </form>
+        </div>
+      ) : null}
+
+      {deleteTarget ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-[2px]"
+          onClick={() => {
+            if (!deletingId) {
+              setDeleteTarget(null);
+              setError(null);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-template-title"
+            aria-describedby="delete-template-description"
+            onClick={(event) => event.stopPropagation()}
+            className="w-full max-w-md overflow-hidden rounded-2xl border border-border bg-surface shadow-2xl"
+          >
+            <div className="p-6">
+              <div className="flex items-start gap-4">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-red-50 text-red-600">
+                  <Icon name="trash" size={21} />
+                </div>
+                <div className="min-w-0">
+                  <h2 id="delete-template-title" className="text-lg font-semibold tracking-tight">
+                    Eliminar plantilla
+                  </h2>
+                  <p id="delete-template-description" className="mt-1.5 text-sm leading-6 text-muted">
+                    Estás a punto de eliminar <span className="font-semibold text-foreground">&ldquo;{deleteTarget.name}&rdquo;</span>.
+                    Esta acción es permanente y no se puede deshacer.
+                  </p>
+                </div>
+              </div>
+
+              {error ? (
+                <div role="alert" className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+                  {error}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-border bg-background px-6 py-4">
+              <button
+                type="button"
+                disabled={deletingId !== null}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setError(null);
+                }}
+                className="rounded-lg border border-border bg-surface px-4 py-2 text-sm font-medium hover:bg-surface-soft disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deletingId !== null}
+                onClick={() => void remove(deleteTarget)}
+                className="inline-flex min-w-36 items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <Icon name="trash" size={16} />
+                {deletingId ? "Eliminando…" : "Sí, eliminar"}
+              </button>
+            </div>
+          </div>
         </div>
       ) : null}
     </div>
