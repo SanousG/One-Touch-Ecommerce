@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Icon } from "@/components/ui/icon";
 import { inputClass } from "@/components/catalog/products-view";
@@ -37,7 +37,8 @@ const STATUS_LABELS: Record<string, string> = {
 
 export function InboxView({ conversations, detail: serverDetail, connection, templates, users }: Props) {
   const router = useRouter();
-  const [detail, setDetail] = useState(serverDetail);
+  const searchParams = useSearchParams();
+  const [loadedDetail, setLoadedDetail] = useState<ConversationDetailDTO | null>(null);
   const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -62,6 +63,18 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
   const cancelRef = useRef(false);
   const conversationRequestRef = useRef(0);
   const messagesViewportRef = useRef<HTMLDivElement>(null);
+  const selectedConversationId = searchParams.get("conversation");
+  const conversationExists = Boolean(
+    selectedConversationId
+    && conversations.some((conversation) => conversation.id === selectedConversationId),
+  );
+  const detail = conversationExists
+    ? serverDetail?.id === selectedConversationId
+      ? serverDetail
+      : loadedDetail?.id === selectedConversationId
+        ? loadedDetail
+        : null
+    : null;
 
   const acceptByKind: Record<typeof fileKind, string> = {
     image: "image/jpeg,image/png,image/webp,image/gif",
@@ -166,18 +179,9 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
   }, [router]);
 
   useEffect(() => {
-    setDetail(serverDetail);
-  }, [serverDetail]);
-
-  useEffect(() => {
-    if (!detail || conversations.some((conversation) => conversation.id === detail.id)) return;
-    setDetail(null);
-    setDraft("");
-    setAttachment(null);
-    setRecordedAudio(null);
-    setTemplatePanel(false);
+    if (!selectedConversationId || conversationExists) return;
     window.history.replaceState(null, "", "/dashboard/conversations");
-  }, [conversations, detail]);
+  }, [conversationExists, selectedConversationId]);
 
   useEffect(() => {
     if (!detail?.id) return;
@@ -248,7 +252,15 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
         }
       }
       if (!loaded) throw new Error(lastError);
-      if (conversationRequestRef.current === requestId) setDetail(loaded);
+      if (conversationRequestRef.current === requestId) {
+        if (detail?.id !== loaded.id) {
+          setDraft("");
+          setAttachment(null);
+          setRecordedAudio(null);
+          setTemplatePanel(false);
+        }
+        setLoadedDetail(loaded);
+      }
     } catch (cause) {
       if (conversationRequestRef.current === requestId) {
         setError(cause instanceof Error ? cause.message : "No se pudo abrir la conversación");

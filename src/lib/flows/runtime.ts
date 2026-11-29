@@ -104,7 +104,7 @@ function checkoutMissing(data: CheckoutExtraction, checkout: CheckoutState): str
   return missing;
 }
 
-function nextCheckoutField(data: CheckoutExtraction, checkout: CheckoutState): string | null {
+function nextCheckoutField(data: CheckoutExtraction): string | null {
   if (!data.quantity) return "cantidad";
   if (!data.customerName) return "nombre";
   if (!data.deliveryZone) return "modalidad";
@@ -478,7 +478,7 @@ export async function runFlowEngine(input: EngineInput): Promise<{ handled: bool
           }
         } else {
           const missing = checkoutMissing(checkout.data, checkout);
-          const nextField = nextCheckoutField(checkout.data, checkout);
+          const nextField = nextCheckoutField(checkout.data);
           if (missing.length && nextField) {
             checkout.pendingField = nextField;
             await sendMessage(actor, input.conversationId, checkoutQuestion(nextField, checkout));
