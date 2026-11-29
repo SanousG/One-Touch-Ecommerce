@@ -192,13 +192,13 @@ export async function listStoreProducts(
 export async function getStoreProduct(
   tenantId: string,
   slug: string,
-  options?: { includeInvisible?: boolean },
+  options?: { includeInvisible?: boolean; includeDraft?: boolean },
 ): Promise<StoreProductDTO | null> {
   const product = await getPrisma().product.findFirst({
     where: {
       tenantId,
       slug,
-      status: "ACTIVE",
+      status: options?.includeDraft ? { in: ["ACTIVE", "DRAFT"] } : "ACTIVE",
       ...(options?.includeInvisible ? {} : { storeVisible: true }),
     },
     include: publicProductInclude,

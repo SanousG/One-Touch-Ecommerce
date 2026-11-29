@@ -251,6 +251,9 @@ export function validateForPublish(args: {
         issues.push({ nodeId: node.id, message: "Checkout necesita una plantilla de tipo Checkout" });
       }
     }
+    if (node.type === "CHECKOUT_FIELD" && node.config.checkoutFields.length === 0) {
+      issues.push({ nodeId: node.id, message: "El campo de checkout debe solicitar al menos un dato" });
+    }
     if (node.type === "DECISION") {
       if (node.config.options.length === 0) {
         issues.push({ nodeId: node.id, message: "La decisión necesita opciones" });

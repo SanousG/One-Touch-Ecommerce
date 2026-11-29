@@ -8,6 +8,7 @@ import { ConnectionsManager } from "@/components/whatsapp/connections-manager";
 import type { CategoryDTO } from "@/lib/catalog/service";
 import type { TemplateTypeDTO } from "@/lib/flows/types";
 import type { ConnectionDTO } from "@/lib/whatsapp/service";
+import type { CheckoutSettingsDTO } from "@/lib/tenants/checkout-settings";
 
 type Settings = {
   id: string;
@@ -28,6 +29,7 @@ type ProviderOption = { kind: string; label: string; available: boolean };
 
 type Props = {
   settings: Settings;
+  checkoutSettings: CheckoutSettingsDTO;
   categories: CategoryDTO[];
   templateTypes: TemplateTypeDTO[];
   connection: ConnectionInfo;
@@ -37,12 +39,13 @@ type Props = {
   webhookBaseConfigured: boolean;
 };
 
-type SectionId = "business" | "whatsapp" | "categories" | "templateTypes" | "store";
+type SectionId = "business" | "checkout" | "whatsapp" | "categories" | "templateTypes" | "store";
 
 type IconName = "settings" | "chat" | "folder" | "tag" | "storefront";
 
 const SECTIONS: Array<{ id: SectionId; icon: IconName; title: string; description: string; summary: string }> = [
   { id: "business", icon: "settings", title: "Datos del negocio", description: "Nombre y dirección de la tienda.", summary: "" },
+  { id: "checkout", icon: "storefront", title: "Checkout, pagos y envíos", description: "Agencias, métodos de pago y adelanto para contraentrega.", summary: "" },
   { id: "whatsapp", icon: "chat", title: "Canal de WhatsApp", description: "Número vinculado y conexión WasenderAPI.", summary: "" },
   { id: "categories", icon: "folder", title: "Categorías del catálogo", description: "Agrupa los productos de la tienda.", summary: "" },
   { id: "templateTypes", icon: "tag", title: "Tipos de plantilla", description: "Crea tipos propios para organizar tus mensajes.", summary: "" },
@@ -206,6 +209,137 @@ function CategoriesSection({ categories }: { categories: CategoryDTO[] }) {
   );
 }
 
+function CheckoutSection({
+  initial,
+  canEdit,
+}: {
+  initial: CheckoutSettingsDTO;
+  canEdit: boolean;
+}) {
+  const router = useRouter();
+  const [advanceType, setAdvanceType] = useState(initial.codAdvanceType);
+  const [advanceValue, setAdvanceValue] = useState(initial.codAdvanceValue);
+  const [agencies, setAgencies] = useState(initial.agencies);
+  const [paymentMethods, setPaymentMethods] = useState(initial.paymentMethods);
+  const [agency, setAgency] = useState("");
+  const [payment, setPayment] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  function addUnique(value: string, values: string[], update: (items: string[]) => void) {
+    const clean = value.trim();
+    if (clean.length < 2 || values.some((item) => item.toLowerCase() === clean.toLowerCase())) return;
+    update([...values, clean]);
+  }
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSaved(false);
+    try {
+      const response = await fetch("/api/admin/tenants/checkout", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          codAdvanceType: advanceType,
+          codAdvanceValue: advanceValue,
+          agencies,
+          paymentMethods,
+        }),
+      });
+      const data = (await response.json()) as { error?: string };
+      if (!response.ok) {
+        setError(data.error ?? "No se pudo guardar");
+        return;
+      }
+      setSaved(true);
+      router.refresh();
+    } catch {
+      setError("No se pudo conectar con el servidor");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-5">
+      <div className="space-y-2">
+        <p className="text-xs font-semibold">Adelanto para contraentrega</p>
+        <div className="grid grid-cols-[1fr_1fr] gap-2">
+          <select disabled={!canEdit} value={advanceType} onChange={(event) => setAdvanceType(event.target.value as "FIXED" | "PERCENTAGE")} className={inputClass}>
+            <option value="FIXED">Monto fijo (S/)</option>
+            <option value="PERCENTAGE">Porcentaje (%)</option>
+          </select>
+          <input disabled={!canEdit} type="number" min="0.01" max={advanceType === "PERCENTAGE" ? 100 : 100000} step="0.01" value={advanceValue} onChange={(event) => setAdvanceValue(event.target.value)} className={inputClass} />
+        </div>
+      </div>
+
+      <ConfigNameList
+        title="Agencias para provincia"
+        placeholder="Ej. Shalom"
+        values={agencies}
+        value={agency}
+        setValue={setAgency}
+        canEdit={canEdit}
+        add={() => { addUnique(agency, agencies, setAgencies); setAgency(""); }}
+        remove={(name) => setAgencies(agencies.filter((item) => item !== name))}
+      />
+      <ConfigNameList
+        title="Métodos de pago digital"
+        placeholder="Ej. Yape"
+        values={paymentMethods}
+        value={payment}
+        setValue={setPayment}
+        canEdit={canEdit}
+        add={() => { addUnique(payment, paymentMethods, setPaymentMethods); setPayment(""); }}
+        remove={(name) => setPaymentMethods(paymentMethods.filter((item) => item !== name))}
+      />
+
+      <p className="rounded-lg bg-amber-50 p-3 text-[11px] text-amber-800">
+        Lima se procesa como delivery. Provincia solicita agencia. Contraentrega siempre exige el adelanto configurado. Los pagos digitales esperan comprobante y verificación manual.
+      </p>
+      {error ? <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{error}</p> : null}
+      {saved ? <p role="status" className="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700">Configuración guardada.</p> : null}
+      {canEdit ? <button type="submit" disabled={saving || paymentMethods.length === 0} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{saving ? "Guardando…" : "Guardar checkout"}</button> : null}
+    </form>
+  );
+}
+
+function ConfigNameList({
+  title, placeholder, values, value, setValue, canEdit, add, remove,
+}: {
+  title: string;
+  placeholder: string;
+  values: string[];
+  value: string;
+  setValue: (value: string) => void;
+  canEdit: boolean;
+  add: () => void;
+  remove: (value: string) => void;
+}) {
+  return (
+    <div className="space-y-2">
+      <p className="text-xs font-semibold">{title}</p>
+      <div className="flex flex-wrap gap-2">
+        {values.length ? values.map((item) => (
+          <span key={item} className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-3 py-1 text-xs">
+            {item}
+            {canEdit ? <button type="button" onClick={() => remove(item)} className="text-red-500" aria-label={`Quitar ${item}`}>×</button> : null}
+          </span>
+        )) : <span className="text-xs text-muted">Sin elementos configurados.</span>}
+      </div>
+      {canEdit ? (
+        <div className="flex gap-2">
+          <input value={value} maxLength={80} onChange={(event) => setValue(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); add(); } }} placeholder={placeholder} className={inputClass} />
+          <button type="button" onClick={add} className="rounded-lg border border-border px-3 text-sm">Añadir</button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function TemplateTypesSection({ templateTypes }: { templateTypes: TemplateTypeDTO[] }) {
   const router = useRouter();
   const [editing, setEditing] = useState<TemplateTypeDTO | null>(null);
@@ -321,7 +455,7 @@ function TemplateTypesSection({ templateTypes }: { templateTypes: TemplateTypeDT
   );
 }
 
-export function ConfigurationCards({ settings, categories, templateTypes, connection, connections, providers, canEdit, webhookBaseConfigured }: Props) {
+export function ConfigurationCards({ settings, checkoutSettings, categories, templateTypes, connection, connections, providers, canEdit, webhookBaseConfigured }: Props) {
   const [active, setActive] = useState<SectionId | null>(null);
 
   useEffect(() => {
@@ -335,6 +469,7 @@ export function ConfigurationCards({ settings, categories, templateTypes, connec
 
   const summaries: Record<SectionId, string> = {
     business: settings.name,
+    checkout: `${checkoutSettings.agencies.length} agencias · ${checkoutSettings.paymentMethods.length} pagos`,
     whatsapp: connection?.verifiedPhone ?? connection?.expectedPhone ?? "Sin conectar",
     categories: `${categories.length} ${categories.length === 1 ? "categoría" : "categorías"}`,
     templateTypes: `${templateTypes.length} ${templateTypes.length === 1 ? "tipo" : "tipos"}`,
@@ -383,6 +518,7 @@ export function ConfigurationCards({ settings, categories, templateTypes, connec
               <button type="button" onClick={() => setActive(null)} aria-label="Cerrar" className="rounded-full px-2 text-xl leading-none text-muted hover:bg-background">×</button>
             </div>
             {active === "business" ? <BusinessSection settings={settings} /> : null}
+            {active === "checkout" ? <CheckoutSection initial={checkoutSettings} canEdit={canEdit} /> : null}
             {active === "whatsapp" ? (
               <WhatsappSection
                 connection={connection}

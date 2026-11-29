@@ -108,6 +108,21 @@ export async function deleteWasenderSession(externalId: string): Promise<void> {
   await wasenderAdminRequest(`/api/whatsapp-sessions/${encodeURIComponent(externalId)}`, { method: "DELETE" });
 }
 
+/** Sincroniza el destino remoto para evitar que una sesión siga enviando a una instancia anterior. */
+export async function updateWasenderSessionWebhook(externalId: string, webhookUrl: string): Promise<void> {
+  await wasenderAdminRequest(`/api/whatsapp-sessions/${encodeURIComponent(externalId)}`, {
+    method: "PUT",
+    body: JSON.stringify({
+      webhook_url: webhookUrl,
+      webhook_enabled: true,
+      webhook_events: ["messages.received", "message.sent", "messages.upsert", "messages.update", "session.status"],
+      ignore_groups: true,
+      ignore_channels: true,
+      read_incoming_messages: false,
+    }),
+  });
+}
+
 /**
  * Obtiene el QR vigente de una sesión pendiente de vinculación. El QR rota solo
  * cuando expiera; `connect` reinicializa el emparejamiento y lo devuelve. Si la

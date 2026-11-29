@@ -280,8 +280,51 @@ model Tenant {
   conversationEvents   ConversationEvent[]
   webhookEvents        WebhookEvent[]
   outboundMessages     OutboundMessage[]
+  checkoutSettings     TenantCheckoutSettings?
+  shippingAgencies     ShippingAgency[]
+  paymentMethods       TenantPaymentMethod[]
 
   @@map("tenants")
+}
+
+model TenantCheckoutSettings {
+  tenantId        String   @id
+  codAdvanceType  String   @default("FIXED")
+  codAdvanceValue Decimal  @default(20) @db.Decimal(12, 2)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  tenant          Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("tenant_checkout_settings")
+}
+
+model ShippingAgency {
+  id        String   @id @default(cuid())
+  tenantId  String
+  name      String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, name])
+  @@index([tenantId, isActive])
+  @@map("shipping_agencies")
+}
+
+model TenantPaymentMethod {
+  id        String   @id @default(cuid())
+  tenantId  String
+  name      String
+  kind      String   @default("DIGITAL")
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, name])
+  @@index([tenantId, isActive])
+  @@map("tenant_payment_methods")
 }
 
 model TenantMembership {

@@ -194,7 +194,7 @@ export async function takeConversation(actor: CatalogActor, id: string): Promise
     }
     const result = await tx.conversation.update({
       where: { id },
-      data: { assignedToId: actor.userId, status: "HUMAN" },
+      data: { assignedToId: actor.userId, status: "HUMAN", mode: "HUMAN" },
     });
     await tx.conversationEvent.create({
       data: {
@@ -242,9 +242,35 @@ export async function assignConversation(actor: CatalogActor, id: string, userId
   if (!member) throw new InboxError("El usuario no pertenece al negocio", 400);
   const updated = await getPrisma().conversation.update({
     where: { id },
-    data: { assignedToId: userId, status: "HUMAN" },
+    data: { assignedToId: userId, status: "HUMAN", mode: "HUMAN" },
   });
   await event(actor.tenantId, id, "ASSIGNED", `Transferida a ${userId}`, actor.userId);
+  return toDTO({ ...updated, contact: row.contact });
+}
+
+export async function activateConversationBot(actor: CatalogActor, id: string): Promise<ConversationDTO> {
+  assertInboxManager(actor.role);
+  const row = await ownedConversation(actor, id);
+  const updated = await getPrisma().$transaction(async (tx) => {
+    const result = await tx.conversation.update({
+      where: { id },
+      data: {
+        assignedToId: null,
+        status: "PENDING",
+        mode: "BOT",
+      },
+    });
+    await tx.conversationEvent.create({
+      data: {
+        tenantId: actor.tenantId,
+        conversationId: id,
+        type: "MODE_CHANGED",
+        description: "Atención automática activada",
+        actorId: actor.userId,
+      },
+    });
+    return result;
+  });
   return toDTO({ ...updated, contact: row.contact });
 }
 
@@ -271,59 +297,62 @@ export async function sendMessage(actor: CatalogActor, conversationId: string, t
   // Idempotencia: se bloquea la fila lógica (tenant+conversación+texto) para que
   // dos peticiones simultáneas no encolen el mismo mensaje dos veces.
   const lockKey = createHash("sha256").update(`${actor.tenantId}:${conversationId}:${trimmed}`).digest().readBigInt64LE(0);
-  const result = await getPrisma().$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockKey})`;
-    const recent = await tx.conversationMessage.findFirst({
-      where: {
-        tenantId: actor.tenantId,
-        conversationId,
-        direction: "OUTBOUND",
-        content: trimmed,
-        createdAt: { gte: new Date(Date.now() - 15_000) },
-      },
-      orderBy: { createdAt: "desc" },
-    });
-    if (recent) return { message: recent, duplicate: true };
+  const result = await getPrisma().$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockKey})`;
+      const recent = await tx.conversationMessage.findFirst({
+        where: {
+          tenantId: actor.tenantId,
+          conversationId,
+          direction: "OUTBOUND",
+          content: trimmed,
+          createdAt: { gte: new Date(Date.now() - 15_000) },
+        },
+        orderBy: { createdAt: "desc" },
+      });
+      if (recent) return { message: recent, duplicate: true };
 
-    const message = await tx.conversationMessage.create({
-      data: {
-        tenantId: actor.tenantId,
-        connectionId: connection.id,
-        conversationId,
-        direction: "OUTBOUND",
-        kind: "TEXT",
-        authorName: actor.userId,
-        content: trimmed,
-        status: "PENDING",
-        createdAt: new Date(),
-      },
-    });
-    await tx.outboundMessage.create({
-      data: {
-        tenantId: actor.tenantId,
-        connectionId: connection.id,
-        conversationId,
-        conversationMessageId: message.id,
-        to: conversation.contact.phone ?? conversation.contact.externalId,
-        text: trimmed,
-        status: "PENDING",
-      },
-    });
-    await tx.conversation.update({
-      where: { id: conversationId },
-      data: { lastMessage: trimmed.slice(0, 200), lastMessageAt: new Date() },
-    });
-    await tx.conversationEvent.create({
-      data: {
-        tenantId: actor.tenantId,
-        conversationId,
-        type: "MESSAGE_OUT",
-        description: "Mensaje encolado para envío",
-        actorId: actor.userId,
-      },
-    });
-    return { message, duplicate: false };
-  });
+      const message = await tx.conversationMessage.create({
+        data: {
+          tenantId: actor.tenantId,
+          connectionId: connection.id,
+          conversationId,
+          direction: "OUTBOUND",
+          kind: "TEXT",
+          authorName: actor.userId,
+          content: trimmed,
+          status: "PENDING",
+          createdAt: new Date(),
+        },
+      });
+      await tx.outboundMessage.create({
+        data: {
+          tenantId: actor.tenantId,
+          connectionId: connection.id,
+          conversationId,
+          conversationMessageId: message.id,
+          to: conversation.contact.phone ?? conversation.contact.externalId,
+          text: trimmed,
+          status: "PENDING",
+        },
+      });
+      await tx.conversation.update({
+        where: { id: conversationId },
+        data: { lastMessage: trimmed.slice(0, 200), lastMessageAt: new Date() },
+      });
+      await tx.conversationEvent.create({
+        data: {
+          tenantId: actor.tenantId,
+          conversationId,
+          type: "MESSAGE_OUT",
+          description: "Mensaje encolado para envío",
+          actorId: actor.userId,
+        },
+      });
+      return { message, duplicate: false };
+    },
+    { maxWait: 15_000, timeout: 20_000 },
+  );
 
   return toMessageDTO(result.message);
 }
@@ -412,7 +441,7 @@ export async function sendImageMessage(
       },
     });
     return message;
-  });
+  }, { maxWait: 15_000, timeout: 20_000 });
 
   return {
     id: created.id,
@@ -512,7 +541,7 @@ export async function sendVideoMessage(
       },
     });
     return message;
-  });
+  }, { maxWait: 15_000, timeout: 20_000 });
 
   return {
     id: created.id,
@@ -627,7 +656,7 @@ export async function sendAudioMessage(
       },
     });
     return message;
-  });
+  }, { maxWait: 15_000, timeout: 20_000 });
 
   return {
     id: created.id,
@@ -766,16 +795,39 @@ export async function ingestWebhook(connection: WhatsAppConnection, payload: unk
     });
     const fromMe = normalized.some((item) => item.type === "message" && (item as NormalizedMessage).fromMe);
     if (inbound?.created && !fromMe) {
+      let flowHandled = false;
+      try {
+        const { routeInboundToPublishedFlow } = await import("../ai/openai-bot");
+        await routeInboundToPublishedFlow({
+          tenantId: connection.tenantId,
+          conversationId: inbound.conversationId,
+          body: inbound.body,
+        });
+      } catch (error) {
+        console.error("[openai-router] no se pudo clasificar:", error instanceof Error ? error.message.slice(0, 200) : "desconocido");
+      }
       try {
         const { runFlowEngine } = await import("../flows/runtime");
-        await runFlowEngine({
+        const result = await runFlowEngine({
           tenantId: connection.tenantId,
           connectionId: connection.id,
           conversationId: inbound.conversationId,
           body: inbound.body,
         });
+        flowHandled = result.handled;
       } catch (error) {
         console.error("[flow-engine] error al ejecutar flujo:", error instanceof Error ? error.message.slice(0, 200) : "desconocido");
+      }
+      if (!flowHandled && inbound.body.trim()) {
+        try {
+          const { runOpenAIBot } = await import("../ai/openai-bot");
+          await runOpenAIBot({
+            tenantId: connection.tenantId,
+            conversationId: inbound.conversationId,
+          });
+        } catch (error) {
+          console.error("[openai-bot] no se pudo responder:", error instanceof Error ? error.message.slice(0, 200) : "desconocido");
+        }
       }
     }
     return { duplicate: false, ignored: !handled };
@@ -926,32 +978,48 @@ async function handleIncomingMessage(connection: WhatsAppConnection, item: Norma
   }
 
   if (!conversation) {
-    conversation = await getPrisma().conversation.create({
-      data: {
-        tenantId: connection.tenantId,
-        connectionId: connection.id,
-        contactId: contact.id,
-        status: "PENDING",
-        mode: "HUMAN",
-        unreadCount: item.fromMe ? 0 : 1,
-        lastMessage: previewText.slice(0, 200),
-        lastMessageAt: item.eventAt ?? new Date(),
-        context,
-      },
-    });
-    await getPrisma().conversationEvent.create({
-      data: { tenantId: connection.tenantId, conversationId: conversation.id, type: "CREATED", description: "Conversación creada desde un mensaje entrante" },
-    });
+    try {
+      conversation = await getPrisma().conversation.create({
+        data: {
+          tenantId: connection.tenantId,
+          connectionId: connection.id,
+          contactId: contact.id,
+          status: "PENDING",
+          mode: "BOT",
+          unreadCount: item.fromMe ? 0 : 1,
+          lastMessage: previewText.slice(0, 200),
+          lastMessageAt: item.eventAt ?? new Date(),
+          context,
+        },
+      });
+      await getPrisma().conversationEvent.create({
+        data: { tenantId: connection.tenantId, conversationId: conversation.id, type: "CREATED", description: "Conversación creada desde un mensaje entrante" },
+      });
+    } catch (error) {
+      // Wasender puede entregar received/upsert simultáneamente. Si el otro
+      // evento creó primero la conversación, se reutiliza en vez de fallar.
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002")) throw error;
+      conversation = await getPrisma().conversation.findUnique({
+        where: { connectionId_contactId: { connectionId: connection.id, contactId: contact.id } },
+      });
+      if (!conversation) throw error;
+    }
   } else {
     const reopened = conversation.status === "RESOLVED";
+    const currentContext = (conversation.context ?? {}) as Record<string, unknown>;
     conversation = await getPrisma().conversation.update({
       where: { id: conversation.id },
       data: {
         status: reopened ? "PENDING" : conversation.status,
+        ...(reopened ? { mode: "BOT" as const, assignedToId: null } : {}),
         unreadCount: item.fromMe ? conversation.unreadCount : conversation.unreadCount + 1,
         lastMessage: previewText.slice(0, 200),
         lastMessageAt: item.eventAt ?? new Date(),
-        context: (products.length ? context : conversation.context) as Prisma.InputJsonValue,
+        // Los ecos salientes de Wasender no deben reescribir un contexto leído
+        // antes de que el motor guarde `flow`, porque borrarían su estado.
+        ...(!item.fromMe && products.length
+          ? { context: { ...currentContext, products } as Prisma.InputJsonValue }
+          : {}),
       },
     });
     if (reopened) {

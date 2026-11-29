@@ -342,10 +342,13 @@ export async function createProduct(
   const price = parsePrice(input.price);
   const variantName = cleanText(input.variantName, 80) ?? "Predeterminada";
   const status = input.status === "ACTIVE" ? "ACTIVE" : "DRAFT";
+  // Estas consultas deben ocurrir antes de abrir la transacción. Ejecutarlas
+  // mediante el cliente global desde dentro del callback puede esperar otra
+  // conexión hasta que la transacción interactiva expire.
+  const slug = await uniqueProductSlug(actor.tenantId, name);
+  const sku = await uniqueSku(actor.tenantId, cleanText(input.variantSku, 40));
 
   const product = await getPrisma().$transaction(async (tx) => {
-    const slug = await uniqueProductSlug(actor.tenantId, name);
-    const sku = await uniqueSku(actor.tenantId, cleanText(input.variantSku, 40));
     const created = await tx.product.create({
       data: {
         tenantId: actor.tenantId,
@@ -368,7 +371,7 @@ export async function createProduct(
       },
     });
     return created.id;
-  });
+  }, { maxWait: 30_000, timeout: 30_000 });
 
   return getProduct(actor, product);
 }
@@ -594,7 +597,15 @@ export async function getPublicImage(imageId: string): Promise<{ storageKey: str
   const image = await getPrisma().productImage.findFirst({
     where: {
       id: imageId,
-      product: { status: "ACTIVE", storeVisible: true },
+      OR: [
+        { product: { status: "ACTIVE", storeVisible: true } },
+        {
+          product: {
+            status: { not: "ARCHIVED" },
+            landings: { some: { publishedVersionId: { not: null } } },
+          },
+        },
+      ],
     },
   });
   if (!image) throw new NotFoundError("Imagen no encontrada");
