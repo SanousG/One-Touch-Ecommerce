@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -30,6 +30,7 @@ import {
   type AIFlowPreview,
   type FlowBlockType,
   type FlowDTO,
+  type FlowDiagramDTO,
   type FlowIssue,
   type GlobalFlowSnapshotItem,
   type TemplateDTO,
@@ -37,6 +38,10 @@ import {
 } from "@/lib/flows/types";
 
 const nodeTypes = { flow: FlowNodeCard };
+const CHECKOUT_SYSTEM_FIELDS = [
+  "cantidad", "nombre", "apellido", "modalidad", "entrega",
+  "distrito", "referencia", "ubicacion", "agencia", "pago",
+] as const;
 
 function newId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
@@ -47,6 +52,32 @@ type Props = {
   templates: TemplateDTO[];
   globalFlows: { id: string; name: string; published: boolean; version: number }[];
   canPublish: boolean;
+};
+
+type AIChatAction = {
+  type: "ADD_BLOCK" | "UPDATE_BLOCK" | "DELETE_BLOCK" | "CONNECT_BLOCKS" | "DELETE_CONNECTION" | "NO_CHANGE";
+  blockType: FlowBlockType | null;
+  nodeId: string | null;
+  sourceId: string | null;
+  targetId: string | null;
+  label: string | null;
+  question: string | null;
+  templateName: string | null;
+  templateContent: string | null;
+  options: Array<{ label: string }>;
+  checkoutPrompts: Array<{
+    id: string;
+    label: string;
+    question: string;
+    systemField: string | null;
+  }>;
+};
+
+type AIChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  changed?: boolean;
 };
 
 function toRFNodes(flow: FlowDTO): FlowRFNode[] {
@@ -88,12 +119,13 @@ function FlowEditorInner({ flow, templates, globalFlows, canPublish }: Props) {
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowRFNode>(toRFNodes(flow));
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(toRFEdges(flow));
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [revision, setRevision] = useState(flow.version.revision);
   const [status, setStatus] = useState<string | null>(null);
   const [issues, setIssues] = useState<FlowIssue[]>([]);
   const [saving, setSaving] = useState(false);
   const [simulating, setSimulating] = useState(false);
-  const [showAIGenerator, setShowAIGenerator] = useState(false);
+  const [editorTemplates, setEditorTemplates] = useState(templates);
 
   const onConnect = (connection: Connection) => setEdges((current) => addEdge({ ...connection, type: "smoothstep", markerEnd: { type: MarkerType.ArrowClosed } }, current));
 
@@ -116,7 +148,7 @@ function FlowEditorInner({ flow, templates, globalFlows, canPublish }: Props) {
   }), [nodes, edges]);
 
   const templateSnapshots: Record<string, TemplateSnapshotItem> = Object.fromEntries(
-    templates.map((template) => [template.id, {
+    editorTemplates.map((template) => [template.id, {
       id: template.id,
       name: template.name,
       type: template.type,
@@ -161,6 +193,176 @@ function FlowEditorInner({ flow, templates, globalFlows, canPublish }: Props) {
         ? { ...node, data: { node: { ...node.data.node, config: { ...node.data.node.config, ...patch } } } }
         : node,
     ));
+  }
+
+  async function resolveAIMessageTemplate(action: AIChatAction): Promise<string | null> {
+    if (action.blockType !== "MESSAGE") return null;
+    const existing = editorTemplates.find((template) =>
+      template.name.toLocaleLowerCase() === action.templateName?.trim().toLocaleLowerCase()
+    );
+    if (existing && !action.templateContent) return existing.id;
+    if (!action.templateContent?.trim()) return existing?.id ?? null;
+    const response = await fetch("/api/admin/templates", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: action.templateName?.trim() || action.label?.trim() || "Mensaje creado por IA",
+        type: "MESSAGE",
+        content: action.templateContent.trim(),
+      }),
+    });
+    const data = (await response.json()) as { error?: string; template?: TemplateDTO };
+    if (!response.ok || !data.template) throw new Error(data.error ?? "No se pudo crear la plantilla del mensaje");
+    setEditorTemplates((current) => [data.template!, ...current]);
+    return data.template.id;
+  }
+
+  async function applyAIAction(action: AIChatAction): Promise<boolean> {
+    if (action.type === "NO_CHANGE") return false;
+    const findNode = (id: string | null) => nodes.find((item) => item.id === id);
+
+    if (action.type === "ADD_BLOCK") {
+      if (!action.blockType) throw new Error("La IA no indicó qué bloque agregar");
+      if (action.blockType === "START" && nodes.some((item) => item.data.node.type === "START")) {
+        throw new Error("El flujo ya tiene un bloque Inicio");
+      }
+      const templateId = await resolveAIMessageTemplate(action);
+      if (action.blockType === "MESSAGE" && !templateId) {
+        throw new Error("El bloque Mensaje necesita contenido o una plantilla existente");
+      }
+      const source = findNode(action.sourceId);
+      const rightmost = nodes.reduce((max, item) => Math.max(max, item.position.x), 80);
+      const id = newId("ai");
+      const config = defaultConfig(action.blockType);
+      config.label = action.label?.trim() || BLOCK_LABELS[action.blockType];
+      if (action.blockType === "MESSAGE" && templateId) config.templateIds = [templateId];
+      if (action.blockType === "DECISION") {
+        config.question = action.question?.trim() || "¿Qué desea hacer?";
+        config.options = action.options.map((option, index) => ({
+          id: `option_${Date.now().toString(36)}_${index + 1}`,
+          label: option.label.slice(0, 120),
+        }));
+      }
+      if (action.blockType === "CHECKOUT_FIELD") {
+        config.checkoutFields = [];
+        config.checkoutPrompts = action.checkoutPrompts.map((prompt, index) => ({
+          id: `prompt_${Date.now().toString(36)}_${index + 1}`,
+          label: prompt.label.slice(0, 80),
+          question: prompt.question.slice(0, 500),
+          systemField: CHECKOUT_SYSTEM_FIELDS.includes((prompt.systemField ?? "") as typeof CHECKOUT_SYSTEM_FIELDS[number])
+            ? prompt.systemField
+            : null,
+        }));
+      }
+      const position = source
+        ? { x: source.position.x + 280, y: source.position.y }
+        : { x: rightmost + 280, y: 100 + (nodes.length % 4) * 170 };
+      const created: FlowRFNode = {
+        id,
+        type: "flow",
+        position,
+        data: { node: { id, type: action.blockType, position, config } },
+      };
+      setNodes((current) => [...current, created]);
+      if (source) {
+        const sourceNode = source.data.node;
+        const usedHandles = new Set(edges.filter((edge) => edge.source === source.id).map((edge) => edge.sourceHandle));
+        const sourceHandle = sourceNode.type === "DECISION"
+          ? sourceNode.config.options.find((option) => !usedHandles.has(option.id))?.id ?? "fallback"
+          : undefined;
+        setEdges((current) => addEdge({
+          id: newId("ai_edge"),
+          source: source.id,
+          target: id,
+          sourceHandle,
+          type: "smoothstep",
+          markerEnd: { type: MarkerType.ArrowClosed },
+        }, current));
+      }
+      setSelectedId(id);
+      setSimulating(false);
+      setStatus("La IA agregó un bloque al borrador. Guarda cuando estés conforme.");
+      return true;
+    }
+
+    if (action.type === "UPDATE_BLOCK") {
+      const target = findNode(action.nodeId);
+      if (!target) throw new Error("No encontré el bloque que la IA intentó modificar");
+      const templateId = target.data.node.type === "MESSAGE"
+        ? await resolveAIMessageTemplate({ ...action, blockType: "MESSAGE" })
+        : null;
+      setNodes((current) => current.map((item) => {
+        if (item.id !== target.id) return item;
+        const config = { ...item.data.node.config };
+        if (action.label?.trim()) config.label = action.label.trim();
+        if (item.data.node.type === "MESSAGE" && templateId) config.templateIds = [templateId];
+        if (item.data.node.type === "DECISION") {
+          if (action.question?.trim()) config.question = action.question.trim();
+          if (action.options.length) {
+            config.options = action.options.map((option, index) => ({
+              id: `option_${Date.now().toString(36)}_${index + 1}`,
+              label: option.label.slice(0, 120),
+            }));
+          }
+        }
+        if (item.data.node.type === "CHECKOUT_FIELD" && action.checkoutPrompts.length) {
+          config.checkoutFields = [];
+          config.checkoutPrompts = action.checkoutPrompts.map((prompt, index) => ({
+            id: `prompt_${Date.now().toString(36)}_${index + 1}`,
+            label: prompt.label.slice(0, 80),
+            question: prompt.question.slice(0, 500),
+            systemField: CHECKOUT_SYSTEM_FIELDS.includes((prompt.systemField ?? "") as typeof CHECKOUT_SYSTEM_FIELDS[number])
+              ? prompt.systemField
+              : null,
+          }));
+        }
+        return { ...item, data: { node: { ...item.data.node, config } } };
+      }));
+      setSelectedId(target.id);
+      setStatus("La IA actualizó el bloque en el borrador.");
+      return true;
+    }
+
+    if (action.type === "DELETE_BLOCK") {
+      const target = findNode(action.nodeId);
+      if (!target) throw new Error("No encontré el bloque que la IA intentó eliminar");
+      if (target.data.node.type === "START") throw new Error("El bloque Inicio no se puede eliminar");
+      setNodes((current) => current.filter((item) => item.id !== target.id));
+      setEdges((current) => current.filter((edge) => edge.source !== target.id && edge.target !== target.id));
+      if (selectedId === target.id) setSelectedId(null);
+      setStatus("La IA eliminó el bloque del borrador.");
+      return true;
+    }
+
+    if (action.type === "DELETE_CONNECTION") {
+      const connection = edges.find((edge) =>
+        edge.source === action.sourceId && edge.target === action.targetId
+      );
+      if (!connection) throw new Error("No encontré la conexión que la IA intentó eliminar");
+      setEdges((current) => current.filter((edge) => edge.id !== connection.id));
+      if (selectedEdgeId === connection.id) setSelectedEdgeId(null);
+      setStatus("La IA eliminó la conexión. Los bloques permanecen intactos.");
+      return true;
+    }
+
+    const source = findNode(action.sourceId);
+    const target = findNode(action.targetId);
+    if (!source || !target) throw new Error("No encontré uno de los bloques que se deben conectar");
+    if (edges.some((edge) => edge.source === source.id && edge.target === target.id)) return false;
+    const usedHandles = new Set(edges.filter((edge) => edge.source === source.id).map((edge) => edge.sourceHandle));
+    const sourceHandle = source.data.node.type === "DECISION"
+      ? source.data.node.config.options.find((option) => !usedHandles.has(option.id))?.id ?? "fallback"
+      : undefined;
+    setEdges((current) => addEdge({
+      id: newId("ai_edge"),
+      source: source.id,
+      target: target.id,
+      sourceHandle,
+      type: "smoothstep",
+      markerEnd: { type: MarkerType.ArrowClosed },
+    }, current));
+    setStatus("La IA conectó los bloques en el borrador.");
+    return true;
   }
 
   function removeSelected() {
@@ -223,7 +425,7 @@ function FlowEditorInner({ flow, templates, globalFlows, canPublish }: Props) {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-background">
+    <div className="-mx-6 -mb-5 -mt-5 flex h-[calc(100dvh-56px)] flex-col overflow-hidden bg-background">
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-4">
         <div className="flex min-w-0 items-center gap-3">
           <span className="text-sm font-bold text-primary">Flujos de venta</span>
@@ -238,7 +440,7 @@ function FlowEditorInner({ flow, templates, globalFlows, canPublish }: Props) {
         </div>
         <div className="flex items-center gap-2">
           {flow.scope === "PRODUCT" ? (
-            <button type="button" onClick={() => setShowAIGenerator(true)} disabled={saving} className="inline-flex items-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 px-3 py-1.5 text-sm font-semibold text-violet-700 hover:bg-violet-100 disabled:opacity-50">
+            <button type="button" onClick={() => { setSelectedId(null); setSimulating(false); }} disabled={saving} className="inline-flex items-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 px-3 py-1.5 text-sm font-semibold text-violet-700 hover:bg-violet-100 disabled:opacity-50">
               <Icon name="star" size={16} /> Diseñar con IA
             </button>
           ) : null}
@@ -279,8 +481,9 @@ function FlowEditorInner({ flow, templates, globalFlows, canPublish }: Props) {
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
-            onNodeClick={(_, node) => { setSelectedId(node.id); setSimulating(false); }}
-            onPaneClick={() => setSelectedId(null)}
+            onNodeClick={(_, node) => { setSelectedEdgeId(null); setSelectedId(node.id); setSimulating(false); }}
+            onEdgeClick={(_, edge) => { setSelectedId(null); setSelectedEdgeId(edge.id); setSimulating(false); }}
+            onPaneClick={() => { setSelectedId(null); setSelectedEdgeId(null); }}
             fitView
             proOptions={{ hideAttribution: true }}
           >
@@ -300,7 +503,7 @@ function FlowEditorInner({ flow, templates, globalFlows, canPublish }: Props) {
           ) : null}
         </div>
 
-        <aside className="flex w-80 shrink-0 flex-col overflow-hidden border-l border-border bg-surface">
+        <aside className="flex w-96 shrink-0 flex-col overflow-hidden border-l border-border bg-surface">
           {simulating ? (
             <FlowSimulator
               diagram={diagram}
@@ -309,29 +512,235 @@ function FlowEditorInner({ flow, templates, globalFlows, canPublish }: Props) {
               productName={flow.productName}
               productPriceLabel={flow.productPriceLabel}
             />
-          ) : selected ? (
-            <Inspector
-              node={selected.data.node}
-              templates={templates}
-              globalFlows={globalFlows}
-              updateConfig={updateConfig}
-              removeSelected={removeSelected}
+          ) : flow.scope === "PRODUCT" ? (
+            <AIFlowChatPanel
+              flowId={flow.id}
+              productName={flow.productName ?? flow.name}
+              diagram={diagram}
+              templates={editorTemplates}
+              applyAction={applyAIAction}
             />
           ) : (
             <div className="p-4 text-xs text-muted">
-              Seleccione un bloque para editar sus propiedades. Arrastre los nodos y conecte las salidas con las flechas laterales.
+              El asistente conversacional está disponible en flujos de productos.
             </div>
           )}
         </aside>
       </div>
-      {showAIGenerator ? (
-        <AIFlowGeneratorDialog
-          flowId={flow.id}
-          productName={flow.productName ?? flow.name}
-          onClose={() => setShowAIGenerator(false)}
+      {selected && !simulating ? (
+        <BlockPropertiesDialog
+          node={selected.data.node}
+          templates={editorTemplates}
+          globalFlows={globalFlows}
+          updateConfig={updateConfig}
+          removeSelected={removeSelected}
+          onClose={() => setSelectedId(null)}
+        />
+      ) : null}
+      {selectedEdgeId && !simulating ? (
+        <ConnectionDialog
+          edge={edges.find((edge) => edge.id === selectedEdgeId) ?? null}
+          nodes={nodes}
+          onDelete={() => {
+            setEdges((current) => current.filter((edge) => edge.id !== selectedEdgeId));
+            setSelectedEdgeId(null);
+            setStatus("Conexión eliminada. Los bloques permanecen intactos.");
+          }}
+          onClose={() => setSelectedEdgeId(null)}
         />
       ) : null}
     </div>
+  );
+}
+
+function AIFlowChatPanel({
+  flowId,
+  productName,
+  diagram,
+  templates,
+  applyAction,
+}: {
+  flowId: string;
+  productName: string;
+  diagram: FlowDiagramDTO;
+  templates: TemplateDTO[];
+  applyAction: (action: AIChatAction) => Promise<boolean>;
+}) {
+  const initialMessage: AIChatMessage = {
+    id: newId("chat"),
+    role: "assistant",
+    content: `Construiremos el flujo de ${productName} bloque por bloque. ¿Con qué bloque deseas comenzar o qué parte del flujo actual quieres modificar?`,
+  };
+  const storageKey = `one-touch:flow-ai-chat:${flowId}`;
+  const [messages, setMessages] = useState<AIChatMessage[]>([initialMessage]);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let restored: AIChatMessage[] | null = null;
+    try {
+      const saved = window.localStorage.getItem(storageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved) as unknown;
+        if (Array.isArray(parsed)) {
+          const valid = parsed.slice(-100).flatMap((item) => {
+            if (!item || typeof item !== "object") return [];
+            const row = item as Record<string, unknown>;
+            if ((row.role !== "user" && row.role !== "assistant") || typeof row.content !== "string") return [];
+            return [{
+              id: typeof row.id === "string" ? row.id : newId("chat"),
+              role: row.role,
+              content: row.content.slice(0, 4000),
+              changed: row.changed === true,
+            } satisfies AIChatMessage];
+          });
+          if (valid.length) restored = valid;
+        }
+      }
+    } catch {
+      window.localStorage.removeItem(storageKey);
+    } finally {
+      const next = restored;
+      queueMicrotask(() => {
+        if (next) setMessages(next);
+        setHistoryLoaded(true);
+      });
+    }
+  }, [storageKey]);
+
+  useEffect(() => {
+    if (!historyLoaded) return;
+    window.localStorage.setItem(storageKey, JSON.stringify(messages.slice(-100)));
+  }, [historyLoaded, messages, storageKey]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, sending]);
+
+  async function submit(message: string) {
+    const content = message.trim();
+    if (!content || sending) return;
+    const userMessage: AIChatMessage = { id: newId("chat"), role: "user", content };
+    setMessages((current) => [...current, userMessage]);
+    setInput("");
+    setSending(true);
+    setError(null);
+    try {
+      const response = await fetch(`/api/admin/flows/${flowId}/chat-ai`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: content,
+          history: messages.map(({ role, content: historyContent }) => ({ role, content: historyContent })),
+          diagram,
+          templates: templates.map((template) => ({
+            id: template.id,
+            name: template.name,
+            type: template.type,
+            content: template.content,
+          })),
+        }),
+      });
+      const data = (await response.json()) as { error?: string; message?: string; action?: AIChatAction };
+      if (!response.ok || !data.message || !data.action) {
+        throw new Error(data.error ?? "La IA no pudo procesar este mensaje");
+      }
+      const changed = await applyAction(data.action);
+      setMessages((current) => [...current, {
+        id: newId("chat"),
+        role: "assistant",
+        content: data.message!,
+        changed,
+      }]);
+    } catch (caught) {
+      const messageText = caught instanceof Error ? caught.message : "No se pudo conectar con el asistente";
+      setError(messageText);
+      setMessages((current) => [...current, {
+        id: newId("chat"),
+        role: "assistant",
+        content: `No pude aplicar ese cambio: ${messageText}. Puedes describirlo de otra manera.`,
+      }]);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <section className="flex h-full min-h-0 flex-col bg-surface">
+      <header className="border-b border-border bg-gradient-to-r from-violet-50 to-indigo-50 px-4 py-3">
+        <div className="flex items-center gap-2">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-violet-600 text-white">
+            <Icon name="star" size={17} />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold">Diseñar con IA</h2>
+            <p className="truncate text-[11px] text-muted">{productName} · {diagram.nodes.length} bloques</p>
+          </div>
+        </div>
+        <p className="mt-2 text-[11px] leading-4 text-violet-800">Conversa y construye el flujo bloque por bloque. Los cambios no se guardan automáticamente.</p>
+        <p className="mt-1 text-[10px] font-medium text-violet-700">Acceso limitado a flujos de venta y plantillas.</p>
+      </header>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        <div className="flex flex-col gap-3">
+          {messages.map((message) => (
+            <div key={message.id} className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}>
+              <div className={`max-w-[90%] rounded-2xl px-3 py-2 text-xs leading-5 ${
+                message.role === "user"
+                  ? "rounded-br-md bg-violet-600 text-white"
+                  : "rounded-bl-md border border-border bg-background text-foreground"
+              }`}>
+                <p className="whitespace-pre-wrap">{message.content}</p>
+                {message.changed ? <p className="mt-1.5 border-t border-emerald-200 pt-1.5 text-[10px] font-semibold text-emerald-700">✓ Aplicado al lienzo</p> : null}
+              </div>
+            </div>
+          ))}
+          {sending ? <div className="self-start rounded-2xl rounded-bl-md border border-border bg-background px-3 py-2 text-xs text-muted">Diseñando…</div> : null}
+          <div ref={bottomRef} />
+        </div>
+      </div>
+
+      <div className="border-t border-border p-3">
+        {messages.length === 1 ? (
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {["Mensaje inicial", "Crear decisión", "Pedir datos"].map((suggestion) => (
+              <button key={suggestion} type="button" onClick={() => submit(suggestion)} className="rounded-full border border-violet-200 bg-violet-50 px-2.5 py-1 text-[10px] text-violet-700">
+                {suggestion}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        <form
+          onSubmit={(event) => { event.preventDefault(); void submit(input); }}
+          className="rounded-xl border border-border bg-background p-2 focus-within:border-violet-300"
+        >
+          <textarea
+            value={input}
+            onChange={(event) => setInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void submit(input);
+              }
+            }}
+            rows={3}
+            maxLength={2000}
+            placeholder="Describe el siguiente bloque…"
+            className="w-full resize-none bg-transparent px-1 text-xs outline-none"
+          />
+          <div className="mt-1 flex items-center justify-between gap-2">
+            <span className="text-[9px] text-muted">Shift + Enter: nueva línea</span>
+            <button type="submit" disabled={sending || !input.trim()} className="inline-flex h-8 items-center gap-1 rounded-lg bg-violet-600 px-3 text-xs font-semibold text-white disabled:opacity-50">
+              <Icon name="arrow" size={13} /> Enviar
+            </button>
+          </div>
+        </form>
+        {error ? <p className="mt-1.5 text-[10px] text-red-600">{error}</p> : null}
+      </div>
+    </section>
   );
 }
 
@@ -675,6 +1084,84 @@ function PreviewStat({ label, value }: { label: string; value: number }) {
   );
 }
 
+function ConnectionDialog({
+  edge,
+  nodes,
+  onDelete,
+  onClose,
+}: {
+  edge: Edge | null;
+  nodes: FlowRFNode[];
+  onDelete: () => void;
+  onClose: () => void;
+}) {
+  if (!edge) return null;
+  const source = nodes.find((node) => node.id === edge.source)?.data.node;
+  const target = nodes.find((node) => node.id === edge.target)?.data.node;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]" onClick={onClose}>
+      <div className="w-full max-w-md rounded-2xl border border-border bg-surface shadow-2xl" onClick={(event) => event.stopPropagation()}>
+        <header className="border-b border-border px-5 py-4">
+          <h2 className="font-semibold">Conexión entre bloques</h2>
+          <p className="mt-1 text-xs text-muted">Puedes eliminar la línea sin borrar los bloques.</p>
+        </header>
+        <div className="p-5">
+          <div className="flex items-center gap-2 rounded-xl border border-border bg-background p-3 text-sm">
+            <span className="min-w-0 flex-1 truncate font-medium">{source?.config.label ?? edge.source}</span>
+            <Icon name="arrow" size={16} className="shrink-0 text-muted" />
+            <span className="min-w-0 flex-1 truncate text-right font-medium">{target?.config.label ?? edge.target}</span>
+          </div>
+        </div>
+        <footer className="flex justify-end gap-2 border-t border-border bg-background px-5 py-4">
+          <button type="button" onClick={onClose} className="rounded-lg border border-border bg-surface px-4 py-2 text-sm">Cancelar</button>
+          <button type="button" onClick={onDelete} className="rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white">Eliminar conexión</button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function BlockPropertiesDialog({
+  node,
+  templates,
+  globalFlows,
+  updateConfig,
+  removeSelected,
+  onClose,
+}: {
+  node: FlowRFNode["data"]["node"];
+  templates: TemplateDTO[];
+  globalFlows: { id: string; name: string; published: boolean; version: number }[];
+  updateConfig: (patch: Partial<FlowRFNode["data"]["node"]["config"]>) => void;
+  removeSelected: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]" onClick={onClose}>
+      <div className="flex h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-2xl" onClick={(event) => event.stopPropagation()}>
+        <header className="flex items-center justify-between gap-3 border-b border-border bg-background px-5 py-3">
+          <div>
+            <h2 className="font-semibold">Propiedades del bloque</h2>
+            <p className="text-xs text-muted">Configura el bloque y cierra para volver al asistente.</p>
+          </div>
+          <button type="button" onClick={onClose} className="rounded-lg border border-border bg-surface px-3 py-1.5 text-sm">
+            Cerrar
+          </button>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <Inspector
+            node={node}
+            templates={templates}
+            globalFlows={globalFlows}
+            updateConfig={updateConfig}
+            removeSelected={removeSelected}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Inspector({
   node,
   templates,
@@ -819,32 +1306,97 @@ function Inspector({
 
         {node.type === "CHECKOUT_FIELD" ? (
           <div className="flex flex-col gap-2">
-            <span className="text-xs font-medium text-muted">Datos que solicita este bloque, en orden</span>
-            {([
-              ["cantidad", "Cantidad"],
-              ["nombre", "Nombre completo"],
-              ["modalidad", "Lima, provincia o recojo"],
-              ["entrega", "Dirección"],
-              ["agencia", "Agencia"],
-              ["pago", "Método de pago"],
-            ] as const).map(([field, label]) => {
-              const checked = config.checkoutFields.includes(field);
-              return (
-                <label key={field} className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => updateConfig({
-                      checkoutFields: checked
-                        ? config.checkoutFields.filter((item) => item !== field)
-                        : [...config.checkoutFields, field],
+            <span className="text-xs font-medium text-muted">Datos que solicitará este bloque</span>
+            {config.checkoutPrompts.map((prompt, index) => (
+              <div key={prompt.id} className="space-y-2 rounded-lg border border-border p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-muted">Dato {index + 1}</span>
+                  <button
+                    type="button"
+                    onClick={() => updateConfig({
+                      checkoutPrompts: config.checkoutPrompts.filter((item) => item.id !== prompt.id),
                     })}
+                    className="text-[11px] font-medium text-red-600"
+                  >
+                    Eliminar
+                  </button>
+                </div>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-muted">Nombre del dato</span>
+                  <input
+                    value={prompt.label}
+                    placeholder="Ej. DNI, color o referencia"
+                    onChange={(event) => updateConfig({
+                      checkoutPrompts: config.checkoutPrompts.map((item) =>
+                        item.id === prompt.id ? { ...item, label: event.target.value } : item
+                      ),
+                    })}
+                    className={inputClass}
                   />
-                  {label}
                 </label>
-              );
-            })}
-            <p className="text-[11px] text-muted">El BOT pregunta cada dato seleccionado por separado y avanza al siguiente bloque cuando todos están completos.</p>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-muted">Pregunta para el cliente</span>
+                  <textarea
+                    value={prompt.question}
+                    placeholder="Ej. ¿Cuál es tu número de DNI?"
+                    onChange={(event) => updateConfig({
+                      checkoutPrompts: config.checkoutPrompts.map((item) =>
+                        item.id === prompt.id ? { ...item, question: event.target.value } : item
+                      ),
+                    })}
+                    className={`${inputClass} min-h-20 resize-y`}
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-muted">Usar también como dato del pedido</span>
+                  <select
+                    value={prompt.systemField ?? ""}
+                    onChange={(event) => updateConfig({
+                      checkoutPrompts: config.checkoutPrompts.map((item) =>
+                        item.id === prompt.id ? { ...item, systemField: event.target.value || null } : item
+                      ),
+                    })}
+                    className={inputClass}
+                  >
+                    <option value="">Dato personalizado</option>
+                    <option value="cantidad">Cantidad</option>
+                    <option value="nombre">Nombre del cliente</option>
+                    <option value="apellido">Apellido del cliente</option>
+                    <option value="modalidad">Modalidad de entrega</option>
+                    <option value="entrega">Dirección</option>
+                    <option value="distrito">Distrito</option>
+                    <option value="referencia">Referencia</option>
+                    <option value="ubicacion">Ubicación de WhatsApp</option>
+                    <option value="agencia">Agencia</option>
+                    <option value="pago">Método de pago</option>
+                  </select>
+                </label>
+              </div>
+            ))}
+            <button
+              type="button"
+              onClick={() => updateConfig({
+                checkoutFields: [],
+                checkoutPrompts: [
+                  ...config.checkoutPrompts,
+                  {
+                    id: newId("checkout_data"),
+                    label: "",
+                    question: "",
+                    systemField: null,
+                  },
+                ],
+              })}
+              className="self-start rounded-lg border border-border px-3 py-2 text-xs font-semibold text-primary"
+            >
+              + Agregar dato
+            </button>
+            {config.checkoutPrompts.length === 0 && config.checkoutFields.length > 0 ? (
+              <p className="rounded-lg bg-amber-50 p-2 text-[11px] text-amber-800">
+                Este bloque usa la configuración anterior: {config.checkoutFields.join(", ")}. Agrega un dato para reemplazarla por preguntas propias.
+              </p>
+            ) : null}
+            <p className="text-[11px] text-muted">El BOT hará las preguntas escritas aquí, una por una. Los datos personalizados aparecerán en el resumen y en el pedido.</p>
           </div>
         ) : null}
 

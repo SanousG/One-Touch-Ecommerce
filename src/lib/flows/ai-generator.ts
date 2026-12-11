@@ -87,43 +87,103 @@ export async function generateSalesFlowPlan(input: {
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) throw new Error("OpenAI no está configurado");
 
-  const response = await fetch(OPENAI_RESPONSES_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    required: ["intro", "question", "options", "fallback"],
+    properties: {
+      intro: {
+        type: "array",
+        minItems: 1,
+        maxItems: 3,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["name", "type", "content", "media"],
+          properties: {
+            name: { type: "string" },
+            type: { type: "string", enum: ["GREETING", "PRODUCT", "MESSAGE"] },
+            content: { type: "string" },
+            media: { type: "string", enum: ["IMAGE", "VIDEO", "NONE"] },
+          },
+        },
+      },
+      question: { type: "string" },
+      options: {
+        type: "array",
+        minItems: 2,
+        maxItems: 4,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["label", "templateName", "templateType", "content", "next"],
+          properties: {
+            label: { type: "string" },
+            templateName: { type: "string" },
+            templateType: { type: "string", enum: ["MESSAGE", "CHECKOUT"] },
+            content: { type: "string" },
+            next: { type: "string", enum: ["DECISION", "END"] },
+          },
+        },
+      },
+      fallback: {
+        type: "object",
+        additionalProperties: false,
+        required: ["label", "templateName", "content"],
+        properties: {
+          label: { type: "string" },
+          templateName: { type: "string" },
+          content: { type: "string" },
+        },
+      },
     },
-    body: JSON.stringify({
-      model: process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini",
-      instructions: [
-        "Eres un arquitecto de flujos de venta por WhatsApp.",
-        "Diseña un flujo breve, natural y orientado a conversión usando únicamente datos reales del producto.",
-        "No inventes características, descuentos, métodos de pago, entrega ni garantías.",
-        "Los textos deben estar en español y ser apropiados para WhatsApp.",
-        "Incluye una opción CHECKOUT que solicite datos, pero no afirme que el pedido o pago fue confirmado.",
-        "Las ramas informativas pueden volver a DECISION; CHECKOUT debe terminar en END.",
-        "El fallback debe pedir al cliente que escriba su consulta para que continúe el BOT.",
-        `Imagen permitida: ${input.allowImage ? "sí" : "no"}. Video permitido: ${input.allowVideo ? "sí" : "no"}.`,
-        "Devuelve exclusivamente JSON válido con esta forma:",
-        JSON.stringify({
-          intro: [{ name: "string", type: "GREETING|PRODUCT|MESSAGE", content: "string", media: "IMAGE|VIDEO|NONE" }],
-          question: "string",
-          options: [{ label: "string", templateName: "string", templateType: "MESSAGE|CHECKOUT", content: "string", next: "DECISION|END" }],
-          fallback: { label: "string", templateName: "string", content: "string" },
-        }),
-      ].join("\n\n"),
-      input: [
-        `Producto real:\n${input.productContext}`,
-        `Objetivo indicado por el usuario:\n${input.objective}`,
-        input.instructions ? `Condiciones adicionales:\n${input.instructions}` : "",
-        `Tono: ${input.tone}. Nivel: ${input.complexity}.`,
-      ].filter(Boolean).join("\n\n"),
-      max_output_tokens: 1800,
-    }),
-    signal: AbortSignal.timeout(45_000),
-  });
-  if (!response.ok) throw new Error(`OpenAI rechazó la generación (${response.status})`);
-  const plan = parsePlan(responseText(await response.json() as OpenAIResponse));
-  if (!plan) throw new Error("OpenAI devolvió un plan no válido");
-  return plan;
+  };
+  let lastError = "OpenAI devolvió un plan no válido";
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const response = await fetch(OPENAI_RESPONSES_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini",
+        instructions: [
+          "Eres un arquitecto de flujos de venta por WhatsApp.",
+          "Diseña un flujo breve, natural y orientado a conversión usando únicamente datos reales del producto.",
+          "No inventes características, descuentos, métodos de pago, entrega ni garantías.",
+          "Los textos deben estar en español y ser apropiados para WhatsApp.",
+          "Incluye exactamente una opción CHECKOUT que conduzca a la compra, sin afirmar que el pedido o pago fue confirmado.",
+          "Las ramas informativas pueden volver a DECISION; CHECKOUT debe terminar en END.",
+          "El fallback debe pedir al cliente que escriba su consulta para que continúe el BOT.",
+          `Imagen permitida: ${input.allowImage ? "sí" : "no"}. Video permitido: ${input.allowVideo ? "sí" : "no"}.`,
+        ].join("\n\n"),
+        input: [
+          `Producto real:\n${input.productContext}`,
+          `Objetivo indicado por el usuario:\n${input.objective}`,
+          input.instructions ? `Condiciones adicionales:\n${input.instructions}` : "",
+          `Tono: ${input.tone}. Nivel: ${input.complexity}.`,
+        ].filter(Boolean).join("\n\n"),
+        text: {
+          format: {
+            type: "json_schema",
+            name: "sales_flow_plan",
+            strict: true,
+            schema,
+          },
+        },
+        max_output_tokens: 1800,
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!response.ok) {
+      lastError = `OpenAI rechazó la generación (${response.status})`;
+      if (response.status < 500 && response.status !== 429) break;
+      continue;
+    }
+    const plan = parsePlan(responseText(await response.json() as OpenAIResponse));
+    if (plan && plan.options.some((option) => option.templateType === "CHECKOUT")) return plan;
+    lastError = "OpenAI devolvió un plan incompleto";
+  }
+  throw new Error(lastError);
 }

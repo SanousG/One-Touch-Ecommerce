@@ -13,6 +13,7 @@ const PAYMENT_LABELS: Record<string, string> = {
   PENDING: "Pendiente de cobro",
   ADVANCE_PENDING: "Adelanto pendiente",
   VOUCHER_RECEIVED: "Comprobante por verificar",
+  VOUCHER_PREVALIDATED: "Prevalidado; confirmar en banca",
   ADVANCE_VERIFIED: "Adelanto verificado",
   PAID: "Pagado",
 };
@@ -124,6 +125,21 @@ export function OrderDetail({ order, canVerifyPayments, canAdjustFulfillment }: 
               <div className="flex justify-between border-t border-border pt-2 font-semibold"><span>Total</span><span className="text-primary">S/ {order.total}</span></div>
             </div>
             {order.deliveryAddress ? <p className="mt-3 rounded-lg bg-background p-3 text-xs text-muted">Destino: {order.deliveryAddress}</p> : null}
+            {order.deliveryDistrict || order.deliveryReference ? (
+              <p className="mt-2 rounded-lg bg-background p-3 text-xs text-muted">
+                {[order.deliveryDistrict ? `Distrito: ${order.deliveryDistrict}` : null, order.deliveryReference ? `Referencia: ${order.deliveryReference}` : null].filter(Boolean).join(" · ")}
+              </p>
+            ) : null}
+            {order.deliveryLatitude && order.deliveryLongitude ? (
+              <a
+                href={`https://www.google.com/maps?q=${encodeURIComponent(`${order.deliveryLatitude},${order.deliveryLongitude}`)}`}
+                target="_blank"
+                rel="noreferrer"
+                className="mt-2 block text-xs font-semibold text-primary hover:underline"
+              >
+                Ver ubicación compartida
+              </a>
+            ) : null}
           </section>
 
           <section className="rounded-xl border border-border bg-surface p-5 shadow-sm">
@@ -151,13 +167,33 @@ export function OrderDetail({ order, canVerifyPayments, canAdjustFulfillment }: 
               {order.vouchers.map((voucher) => (
                 <div key={voucher.id} className="mt-3 rounded-lg border border-border p-3 text-xs">
                   <p className="font-medium">{voucher.fileName}</p>
-                  <p className="text-muted">Reportado: S/ {voucher.amountReported} · {voucher.verified ? "Verificado" : "Sin verificar"}</p>
+                   <p className="text-muted">Reportado: S/ {voucher.amountReported} · {voucher.verified ? "Verificado" : "Sin verificar"}</p>
+                  {voucher.autoReviewedAt ? (
+                    <p className={voucher.autoReviewPassed ? "mt-1 text-amber-700" : "mt-1 text-red-700"}>
+                      Revisión preliminar: {voucher.autoReviewPassed ? "aprobada" : "no aprobada"}
+                      {voucher.autoReviewNotes ? ` · ${voucher.autoReviewNotes}` : ""}
+                    </p>
+                  ) : null}
+                  {voucher.rejectionReason ? <p className="mt-1 text-red-700">Rechazado: {voucher.rejectionReason}</p> : null}
                   <div className="mt-2 flex gap-2">
                     <a href={voucher.url} target="_blank" rel="noreferrer" className="text-primary hover:underline">Ver comprobante</a>
-                    {!voucher.verified && canVerifyPayments ? (
-                      <button type="button" disabled={busy} onClick={() => action({ action: "VERIFY_ADVANCE", voucherId: voucher.id, amount: voucher.amountReported })} className="font-semibold text-emerald-700 hover:underline">
-                        Verificar adelanto
-                      </button>
+                    {!voucher.verified && !voucher.rejectedAt && canVerifyPayments ? (
+                      <>
+                        <button type="button" disabled={busy} onClick={() => action({ action: "VERIFY_ADVANCE", voucherId: voucher.id, amount: voucher.amountReported })} className="font-semibold text-emerald-700 hover:underline">
+                          Confirmar en banca
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            const reason = window.prompt("Motivo del rechazo");
+                            if (reason?.trim()) void action({ action: "REJECT_VOUCHER", voucherId: voucher.id, reason });
+                          }}
+                          className="font-semibold text-red-700 hover:underline"
+                        >
+                          Rechazar
+                        </button>
+                      </>
                     ) : null}
                   </div>
                 </div>

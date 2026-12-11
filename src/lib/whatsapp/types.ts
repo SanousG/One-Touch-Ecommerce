@@ -57,6 +57,12 @@ export type NormalizedMessage = {
   body: string;
   kind: MessageKind;
   media?: IncomingMedia;
+  location?: {
+    latitude: number;
+    longitude: number;
+    name: string | null;
+    address: string | null;
+  };
   eventAt: Date | null;
 };
 

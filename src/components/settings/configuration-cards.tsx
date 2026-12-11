@@ -217,8 +217,10 @@ function CheckoutSection({
   canEdit: boolean;
 }) {
   const router = useRouter();
+  const [codPolicy, setCodPolicy] = useState(initial.codPolicy);
   const [advanceType, setAdvanceType] = useState(initial.codAdvanceType);
   const [advanceValue, setAdvanceValue] = useState(initial.codAdvanceValue);
+  const [reservationMinutes, setReservationMinutes] = useState(String(initial.provisionalReservationMinutes));
   const [agencies, setAgencies] = useState(initial.agencies);
   const [paymentMethods, setPaymentMethods] = useState(initial.paymentMethods);
   const [agency, setAgency] = useState("");
@@ -243,8 +245,10 @@ function CheckoutSection({
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          codPolicy,
           codAdvanceType: advanceType,
           codAdvanceValue: advanceValue,
+          provisionalReservationMinutes: Number(reservationMinutes),
           agencies,
           paymentMethods,
         }),
@@ -266,6 +270,15 @@ function CheckoutSection({
   return (
     <form onSubmit={submit} className="space-y-5">
       <div className="space-y-2">
+        <p className="text-xs font-semibold">Política de contraentrega</p>
+        <select disabled={!canEdit} value={codPolicy} onChange={(event) => setCodPolicy(event.target.value as "IMMEDIATE" | "OPTIONAL" | "REQUIRED")} className={inputClass}>
+          <option value="IMMEDIATE">Reservar sin adelanto</option>
+          <option value="OPTIONAL">Adelanto opcional para reservar</option>
+          <option value="REQUIRED">Adelanto obligatorio</option>
+        </select>
+      </div>
+
+      {codPolicy !== "IMMEDIATE" ? <div className="space-y-2">
         <p className="text-xs font-semibold">Adelanto para contraentrega</p>
         <div className="grid grid-cols-[1fr_1fr] gap-2">
           <select disabled={!canEdit} value={advanceType} onChange={(event) => setAdvanceType(event.target.value as "FIXED" | "PERCENTAGE")} className={inputClass}>
@@ -274,7 +287,12 @@ function CheckoutSection({
           </select>
           <input disabled={!canEdit} type="number" min="0.01" max={advanceType === "PERCENTAGE" ? 100 : 100000} step="0.01" value={advanceValue} onChange={(event) => setAdvanceValue(event.target.value)} className={inputClass} />
         </div>
-      </div>
+      </div> : null}
+
+      <label className="block space-y-2">
+        <span className="text-xs font-semibold">Vigencia de reserva provisional (minutos)</span>
+        <input disabled={!canEdit} type="number" min="5" max="1440" step="1" value={reservationMinutes} onChange={(event) => setReservationMinutes(event.target.value)} className={inputClass} />
+      </label>
 
       <ConfigNameList
         title="Agencias para provincia"
@@ -298,7 +316,7 @@ function CheckoutSection({
       />
 
       <p className="rounded-lg bg-amber-50 p-3 text-[11px] text-amber-800">
-        Lima se procesa como delivery. Provincia solicita agencia. Contraentrega siempre exige el adelanto configurado. Los pagos digitales esperan comprobante y verificación manual.
+        Lima se procesa como delivery y provincia solicita agencia. La revisión automática del comprobante solo crea una reserva provisional; la confirmación bancaria final sigue siendo humana.
       </p>
       {error ? <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">{error}</p> : null}
       {saved ? <p role="status" className="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700">Configuración guardada.</p> : null}

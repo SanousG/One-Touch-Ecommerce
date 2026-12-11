@@ -45,7 +45,9 @@ export function FlowNodeCard({ data, selected }: NodeProps<FlowRFNode>) {
         ) : null}
         {node.type === "CHECKOUT_FIELD" ? (
           <p className="mt-1 line-clamp-2 text-[10px] text-orange-700">
-            {node.config.checkoutFields.length ? node.config.checkoutFields.join(" → ") : "Sin campos"}
+            {node.config.checkoutPrompts.length
+              ? node.config.checkoutPrompts.map((prompt) => prompt.label || "Sin nombre").join(" → ")
+              : node.config.checkoutFields.length ? node.config.checkoutFields.join(" → ") : "Sin datos"}
           </p>
         ) : null}
         {isDecision ? (

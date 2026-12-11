@@ -87,6 +87,23 @@ export function normalizeDiagram(input: unknown): FlowDiagramDTO {
     const checkoutFields = Array.isArray(rawConfig.checkoutFields)
       ? rawConfig.checkoutFields.filter((value): value is string => typeof value === "string" && (CHECKOUT_FIELDS as readonly string[]).includes(value))
       : [];
+    const checkoutPrompts = Array.isArray(rawConfig.checkoutPrompts)
+      ? rawConfig.checkoutPrompts.slice(0, 12).map((item, index) => {
+          const prompt = item as Record<string, unknown>;
+          const systemField = typeof prompt.systemField === "string"
+            && ["cantidad", "nombre", "apellido", "modalidad", "entrega", "distrito", "referencia", "ubicacion", "agencia", "pago"].includes(prompt.systemField)
+            ? prompt.systemField
+            : null;
+          return {
+            id: typeof prompt.id === "string" && prompt.id
+              ? cleanId(prompt.id, `ID del dato ${index + 1}`)
+              : `field_${index + 1}`,
+            label: cleanText(prompt.label, 80, `Nombre del dato ${index + 1}`),
+            question: cleanText(prompt.question, 500, `Pregunta del dato ${index + 1}`),
+            systemField,
+          };
+        })
+      : [];
 
     const endMode = END_MODES.includes(rawConfig.endMode as never)
       ? (rawConfig.endMode as typeof END_MODES[number])
@@ -106,6 +123,7 @@ export function normalizeDiagram(input: unknown): FlowDiagramDTO {
           ? cleanId(rawConfig.globalFlowId, "Flujo global")
           : "",
         checkoutFields,
+        checkoutPrompts,
         endMode,
         finalTemplateId: typeof rawConfig.finalTemplateId === "string" && rawConfig.finalTemplateId
           ? cleanId(rawConfig.finalTemplateId, "Plantilla final")
@@ -251,8 +269,15 @@ export function validateForPublish(args: {
         issues.push({ nodeId: node.id, message: "Checkout necesita una plantilla de tipo Checkout" });
       }
     }
-    if (node.type === "CHECKOUT_FIELD" && node.config.checkoutFields.length === 0) {
+    if (node.type === "CHECKOUT_FIELD" && node.config.checkoutFields.length === 0 && node.config.checkoutPrompts.length === 0) {
       issues.push({ nodeId: node.id, message: "El campo de checkout debe solicitar al menos un dato" });
+    }
+    if (node.type === "CHECKOUT_FIELD") {
+      node.config.checkoutPrompts.forEach((prompt) => {
+        if (!prompt.label || !prompt.question) {
+          issues.push({ nodeId: node.id, message: "Cada dato personalizado necesita nombre y pregunta" });
+        }
+      });
     }
     if (node.type === "DECISION") {
       if (node.config.options.length === 0) {

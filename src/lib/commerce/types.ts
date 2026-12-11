@@ -30,9 +30,15 @@ export type OrderLineInput = { variantId: string; quantity: number };
 
 export type CreateOrderInput = {
   customerName: string;
+  customerFirstName?: string | null;
+  customerLastName?: string | null;
   customerPhone: string;
   deliveryMode: "LOCAL" | "PICKUP";
   deliveryAddress?: string | null;
+  deliveryDistrict?: string | null;
+  deliveryReference?: string | null;
+  deliveryLatitude?: string | number | null;
+  deliveryLongitude?: string | number | null;
   shippingCost?: string | number;
   shippingKnown?: boolean;
   paymentMethod: "CASH_ON_DELIVERY" | "TRANSFER";
@@ -61,6 +67,12 @@ export type VoucherDTO = {
   verified: boolean;
   verifiedAmount: string | null;
   verifiedAt: string | null;
+  autoReviewPassed: boolean | null;
+  autoReviewConfidence: number | null;
+  autoReviewNotes: string | null;
+  autoReviewedAt: string | null;
+  rejectedAt: string | null;
+  rejectionReason: string | null;
   url: string;
 };
 
@@ -78,9 +90,15 @@ export type OrderDTO = {
   orderNumber: number;
   origin: string;
   customerName: string;
+  customerFirstName: string | null;
+  customerLastName: string | null;
   customerPhone: string;
   deliveryMode: string;
   deliveryAddress: string | null;
+  deliveryDistrict: string | null;
+  deliveryReference: string | null;
+  deliveryLatitude: string | null;
+  deliveryLongitude: string | null;
   shippingCost: string;
   shippingKnown: boolean;
   paymentMethod: string;

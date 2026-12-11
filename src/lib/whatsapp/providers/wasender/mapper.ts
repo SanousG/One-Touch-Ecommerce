@@ -54,6 +54,25 @@ function extractMedia(message: Record<string, unknown>, body: string): IncomingM
   return undefined;
 }
 
+function extractLocation(message: Record<string, unknown>): {
+  latitude: number;
+  longitude: number;
+  name: string | null;
+  address: string | null;
+} | undefined {
+  const raw = asRecord(message.locationMessage);
+  if (!raw) return undefined;
+  const latitude = Number(raw.degreesLatitude ?? raw.latitude);
+  const longitude = Number(raw.degreesLongitude ?? raw.longitude);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return undefined;
+  return {
+    latitude,
+    longitude,
+    name: text(raw.name),
+    address: text(raw.address),
+  };
+}
+
 function toDate(value: unknown): Date | null {
   if (typeof value === "number" && Number.isFinite(value)) {
     return new Date(value > 1e12 ? value : value * 1000);
@@ -92,6 +111,7 @@ export function mapWasenderMessage(raw: unknown, eventName: string): NormalizedE
     body,
     kind: detectKind(message),
     media: extractMedia(message, body),
+    location: extractLocation(message),
     eventAt: toDate(record.messageTimestamp) ?? toDate(record.timestamp),
   }];
 }

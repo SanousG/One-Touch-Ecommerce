@@ -45,8 +45,12 @@ export const CHECKOUT_FIELDS = [
   "variante",
   "cantidad",
   "nombre",
+  "apellido",
   "telefono",
   "entrega",
+  "distrito",
+  "referencia",
+  "ubicacion",
   "modalidad",
   "agencia",
   "pago",
@@ -56,6 +60,12 @@ export const CHECKOUT_FIELDS = [
 ] as const;
 
 export type FlowOption = { id: string; label: string };
+export type CheckoutPrompt = {
+  id: string;
+  label: string;
+  question: string;
+  systemField: string | null;
+};
 
 export type FlowNodeConfig = {
   label: string;
@@ -65,6 +75,7 @@ export type FlowNodeConfig = {
   fallbackLabel: string;
   globalFlowId: string;
   checkoutFields: string[];
+  checkoutPrompts: CheckoutPrompt[];
   endMode: FlowEndMode;
   finalTemplateId: string;
 };
@@ -179,6 +190,14 @@ export type TemplateDTO = {
   imageUrl: string | null;
   imageMimeType: string | null;
   isActive: boolean;
+  usedInFlows: Array<{
+    flowId: string;
+    flowName: string;
+    scope: "PRODUCT" | "GLOBAL";
+    productName: string | null;
+    draft: boolean;
+    published: boolean;
+  }>;
   createdAt: string;
   updatedAt: string;
 };
@@ -213,7 +232,8 @@ export function defaultConfig(type: FlowBlockType): FlowNodeConfig {
         : [],
     fallbackLabel: "Respuesta no reconocida",
     globalFlowId: "",
-    checkoutFields: type === "CHECKOUT" ? [...CHECKOUT_FIELDS] : type === "CHECKOUT_FIELD" ? ["cantidad"] : [],
+    checkoutFields: type === "CHECKOUT" ? [...CHECKOUT_FIELDS] : [],
+    checkoutPrompts: [],
     endMode: "FINISH",
     finalTemplateId: "",
   };
@@ -225,7 +245,15 @@ export function defaultConfig(type: FlowBlockType): FlowNodeConfig {
  */
 export function normalizeLegacyDecisionHandles(diagram: FlowDiagramDTO): FlowDiagramDTO {
   const renamed = new Map<string, string>();
-  const nodes = diagram.nodes.map((node) => {
+  const nodes = diagram.nodes.map((rawNode) => {
+    const node = {
+      ...rawNode,
+      config: {
+        ...defaultConfig(rawNode.type),
+        ...rawNode.config,
+        checkoutPrompts: rawNode.config.checkoutPrompts ?? [],
+      },
+    };
     if (node.type !== "DECISION") return node;
     const legacyIndex = node.config.options.findIndex((option) => option.id === "fallback");
     if (legacyIndex < 0) return node;

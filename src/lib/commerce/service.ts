@@ -1,4 +1,5 @@
 import "server-only";
+import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import {
   assertFulfillmentManager,
@@ -16,6 +17,7 @@ import type {
   MovementDTO,
   OrderDTO,
 } from "./types";
+import { reviewVoucherAutomatically } from "./voucher-review";
 
 export class CommerceError extends Error {
   constructor(message: string, public status = 400) {
@@ -53,6 +55,14 @@ function decimal(value: unknown, field: string, allowZero = true): Prisma.Decima
     throw new CommerceError(`${field} debe ser un importe válido`, 400);
   }
   return new Prisma.Decimal(amount.toFixed(2));
+}
+
+function coordinate(value: unknown, field: string, min: number, max: number): Prisma.Decimal {
+  const amount = Number(value);
+  if (!Number.isFinite(amount) || amount < min || amount > max) {
+    throw new CommerceError(`${field} no es válida`, 400);
+  }
+  return new Prisma.Decimal(amount.toFixed(7));
 }
 
 function cleanText(value: unknown, field: string, max: number, required = false): string | null {
@@ -178,6 +188,9 @@ const orderInclude = {
 function toVoucherDTO(voucher: {
   id: string; fileName: string; amountReported: Prisma.Decimal; reference: string | null;
   verified: boolean; verifiedAmount: Prisma.Decimal | null; verifiedAt: Date | null;
+  autoReviewPassed: boolean | null; autoReviewConfidence: Prisma.Decimal | null;
+  autoReviewNotes: string | null; autoReviewedAt: Date | null; rejectedAt: Date | null;
+  rejectionReason: string | null;
 }): OrderDTO["vouchers"][number] {
   return {
     id: voucher.id,
@@ -187,6 +200,12 @@ function toVoucherDTO(voucher: {
     verified: voucher.verified,
     verifiedAmount: voucher.verifiedAmount?.toFixed(2) ?? null,
     verifiedAt: voucher.verifiedAt?.toISOString() ?? null,
+    autoReviewPassed: voucher.autoReviewPassed,
+    autoReviewConfidence: voucher.autoReviewConfidence?.toNumber() ?? null,
+    autoReviewNotes: voucher.autoReviewNotes,
+    autoReviewedAt: voucher.autoReviewedAt?.toISOString() ?? null,
+    rejectedAt: voucher.rejectedAt?.toISOString() ?? null,
+    rejectionReason: voucher.rejectionReason,
     url: `/api/admin/orders/vouchers/${voucher.id}/file`,
   };
 }
@@ -197,9 +216,15 @@ function toOrderDTO(order: Prisma.OrderGetPayload<{ include: typeof orderInclude
     orderNumber: order.orderNumber,
     origin: order.origin,
     customerName: order.customerName,
+    customerFirstName: order.customerFirstName,
+    customerLastName: order.customerLastName,
     customerPhone: order.customerPhone,
     deliveryMode: order.deliveryMode,
     deliveryAddress: order.deliveryAddress,
+    deliveryDistrict: order.deliveryDistrict,
+    deliveryReference: order.deliveryReference,
+    deliveryLatitude: order.deliveryLatitude?.toFixed(7) ?? null,
+    deliveryLongitude: order.deliveryLongitude?.toFixed(7) ?? null,
     shippingCost: order.shippingCost.toFixed(2),
     shippingKnown: order.shippingKnown,
     paymentMethod: order.paymentMethod,
@@ -359,9 +384,15 @@ export async function createOrder(
         orderNumber,
         origin: context?.origin ?? "MANUAL",
         customerName,
+        customerFirstName: cleanText(input.customerFirstName, "Nombre", 80),
+        customerLastName: cleanText(input.customerLastName, "Apellido", 80),
         customerPhone,
         deliveryMode,
         deliveryAddress: cleanText(input.deliveryAddress, "Dirección", 300),
+        deliveryDistrict: cleanText(input.deliveryDistrict, "Distrito", 100),
+        deliveryReference: cleanText(input.deliveryReference, "Referencia", 300),
+        deliveryLatitude: input.deliveryLatitude == null ? null : coordinate(input.deliveryLatitude, "Latitud", -90, 90),
+        deliveryLongitude: input.deliveryLongitude == null ? null : coordinate(input.deliveryLongitude, "Longitud", -180, 180),
         shippingCost,
         shippingKnown,
         paymentMethod,
@@ -415,7 +446,9 @@ export async function createOrder(
         orderId: order.id,
         type: "CREATED",
         description: context?.reserveStock === false
-          ? `Pedido #${orderNumber} creado pendiente de validación de pago; aún no reserva stock.`
+          ? requiresAdvance
+            ? `Pedido #${orderNumber} creado pendiente de validación de pago; aún no reserva stock.`
+            : `Pedido #${orderNumber} registrado sin reserva de stock; la disponibilidad se validará al iniciar la preparación.`
           : `Pedido #${orderNumber} confirmado; ${normalized.length} línea(s), ${normalized.reduce((sum, item) => sum + item.quantity, 0)} unidad(es) reservadas.`,
         createdById: actor.userId,
       },
@@ -468,6 +501,172 @@ export async function attachVoucher(
   return getOrder(actor, orderId);
 }
 
+export type AutomaticVoucherSubmission = {
+  order: OrderDTO;
+  passed: boolean;
+  notes: string;
+  expiresAt: string | null;
+};
+
+/**
+ * Registra y revisa preliminarmente un comprobante. Una aprobación automática
+ * solo crea una reserva provisional; nunca confirma que el dinero ingresó.
+ */
+export async function submitVoucherForAutomaticReview(
+  actor: Actor,
+  orderId: string,
+  file: { storageKey: string; fileName: string; mimeType: string; sizeBytes: number },
+  bytes: Buffer,
+  input: { amountReported?: unknown; reference?: unknown },
+  reservationMinutes = 30,
+): Promise<AutomaticVoucherSubmission> {
+  assertPaymentVerification(actor.role);
+  const order = await findOwnedOrder(actor, orderId);
+  if (order.fulfillmentStatus === "CANCELLED" || ["DELIVERED", "PAID"].includes(order.paymentStatus)) {
+    throw new CommerceError("No se pueden adjuntar comprobantes a este pedido", 409);
+  }
+  const amountReported = decimal(input.amountReported, "Monto reportado", false);
+  const contentHash = createHash("sha256").update(bytes).digest("hex");
+  const duplicate = await getPrisma().paymentVoucher.findFirst({
+    where: { tenantId: actor.tenantId, contentHash },
+    select: { id: true, orderId: true },
+  });
+  const automatic = duplicate
+    ? {
+        passed: false,
+        confidence: 1,
+        notes: duplicate.orderId === orderId
+          ? "Este comprobante ya fue enviado para este pedido."
+          : "Este comprobante ya fue utilizado en otro pedido.",
+        detectedAmount: null,
+        detectedReference: null,
+      }
+    : await reviewVoucherAutomatically({
+        bytes,
+        mimeType: file.mimeType,
+        expectedAmount: amountReported.toFixed(2),
+      });
+  const amountMatches = automatic.detectedAmount === null
+    || new Prisma.Decimal(automatic.detectedAmount).gte(amountReported);
+  const passed = automatic.passed && amountMatches;
+  const notes = amountMatches
+    ? automatic.notes
+    : `El monto detectado (S/ ${automatic.detectedAmount?.toFixed(2)}) es menor al requerido (S/ ${amountReported.toFixed(2)}).`;
+  const safeMinutes = Math.max(5, Math.min(24 * 60, Math.trunc(reservationMinutes) || 30));
+  const expiresAt = new Date(Date.now() + safeMinutes * 60_000);
+
+  await getPrisma().$transaction(async (tx) => {
+    await tx.paymentVoucher.create({
+      data: {
+        tenantId: actor.tenantId,
+        orderId,
+        storageKey: file.storageKey,
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        sizeBytes: file.sizeBytes,
+        contentHash,
+        amountReported,
+        reference: automatic.detectedReference
+          ?? cleanText(input.reference, "Referencia", 80),
+        autoReviewPassed: passed,
+        autoReviewConfidence: new Prisma.Decimal(automatic.confidence.toFixed(4)),
+        autoReviewNotes: notes,
+        autoReviewedAt: new Date(),
+        ...(!passed ? {
+          rejectedAt: new Date(),
+          rejectedById: "automatic-review",
+          rejectionReason: notes,
+        } : {}),
+        createdById: actor.userId,
+      },
+    });
+
+    if (!passed) {
+      await tx.order.update({
+        where: { id: orderId },
+        data: { paymentStatus: "VOUCHER_RECEIVED" },
+      });
+      await tx.orderEvent.create({
+        data: {
+          tenantId: actor.tenantId,
+          orderId,
+          type: "VOUCHER_REJECTED",
+          description: `Revisión automática preliminar no superada: ${notes}`,
+          amount: amountReported,
+          createdById: "automatic-review",
+        },
+      });
+      return;
+    }
+
+    for (const item of order.items) {
+      const locked = await tx.$queryRaw<{ stockPhysical: number; stockReserved: number }[]>`
+        SELECT "stockPhysical", "stockReserved" FROM product_variants
+        WHERE id = ${item.variantId} AND "tenantId" = ${actor.tenantId} FOR UPDATE
+      `;
+      const stock = locked[0];
+      const existing = await tx.stockReservation.findUnique({
+        where: { orderId_variantId: { orderId, variantId: item.variantId } },
+      });
+      if (!stock) throw new CommerceNotFoundError(`No se encontró stock para ${item.sku}`);
+      if (existing?.status === "CONSUMED") {
+        throw new CommerceConflictError(`La reserva de ${item.sku} ya fue consumida`);
+      }
+      if (existing?.status !== "ACTIVE" && existing?.status !== "PROVISIONAL") {
+        if (stock.stockPhysical - stock.stockReserved < item.quantity) {
+          throw new CommerceConflictError(`Stock insuficiente para ${item.sku} durante la revisión automática`);
+        }
+        await tx.productVariant.update({
+          where: { id: item.variantId },
+          data: { stockReserved: { increment: item.quantity } },
+        });
+      }
+      if (existing) {
+        await tx.stockReservation.update({
+          where: { id: existing.id },
+          data: {
+            status: existing.status === "ACTIVE" ? "ACTIVE" : "PROVISIONAL",
+            expiresAt: existing.status === "ACTIVE" ? null : expiresAt,
+            releasedAt: null,
+          },
+        });
+      } else {
+        await tx.stockReservation.create({
+          data: {
+            tenantId: actor.tenantId,
+            orderId,
+            variantId: item.variantId,
+            quantity: item.quantity,
+            status: "PROVISIONAL",
+            expiresAt,
+          },
+        });
+      }
+    }
+    await tx.order.update({
+      where: { id: orderId },
+      data: { paymentStatus: "VOUCHER_PREVALIDATED" },
+    });
+    await tx.orderEvent.create({
+      data: {
+        tenantId: actor.tenantId,
+        orderId,
+        type: "VOUCHER_PREVALIDATED",
+        description: `Comprobante superó la revisión automática preliminar. Stock reservado provisionalmente hasta ${expiresAt.toISOString()}; pendiente de confirmación bancaria humana.`,
+        amount: amountReported,
+        createdById: "automatic-review",
+      },
+    });
+  }, { maxWait: 15_000, timeout: 30_000 });
+
+  return {
+    order: await getOrder(actor, orderId),
+    passed,
+    notes,
+    expiresAt: passed ? expiresAt.toISOString() : null,
+  };
+}
+
 export async function verifyAdvance(
   actor: Actor,
   orderId: string,
@@ -481,6 +680,7 @@ export async function verifyAdvance(
   });
   if (!voucher) throw new CommerceNotFoundError("Comprobante no encontrado");
   if (voucher.verified) throw new CommerceConflictError("El comprobante ya fue verificado");
+  if (voucher.rejectedAt) throw new CommerceConflictError("El comprobante fue rechazado");
   const amount = decimal(input.amount ?? voucher.amountReported, "Monto verificado", false);
   const remaining = order.advanceRequired.sub(order.advancePaid);
   if (amount.gt(remaining)) {
@@ -491,11 +691,17 @@ export async function verifyAdvance(
 
   await getPrisma().$transaction(async (tx) => {
     if (fullyPaid) {
-      const existingReservations = await tx.stockReservation.count({
-        where: { orderId, tenantId: actor.tenantId, status: "ACTIVE" },
-      });
-      if (existingReservations === 0) {
-        for (const item of order.items) {
+      for (const item of order.items) {
+        const reservation = await tx.stockReservation.findUnique({
+          where: { orderId_variantId: { orderId, variantId: item.variantId } },
+        });
+        if (reservation?.status === "ACTIVE") continue;
+        if (reservation?.status === "PROVISIONAL") {
+          await tx.stockReservation.update({
+            where: { id: reservation.id },
+            data: { status: "ACTIVE", expiresAt: null },
+          });
+        } else {
           const locked = await tx.$queryRaw<{ stockPhysical: number; stockReserved: number }[]>`
             SELECT "stockPhysical", "stockReserved" FROM product_variants
             WHERE id = ${item.variantId} AND "tenantId" = ${actor.tenantId} FOR UPDATE
@@ -508,14 +714,24 @@ export async function verifyAdvance(
             where: { id: item.variantId },
             data: { stockReserved: { increment: item.quantity } },
           });
-          await tx.stockReservation.create({
-            data: {
+          if (reservation) {
+            await tx.stockReservation.update({
+              where: { id: reservation.id },
+              data: {
+                status: "ACTIVE",
+                quantity: item.quantity,
+                expiresAt: null,
+                releasedAt: null,
+              },
+            });
+          } else {
+            await tx.stockReservation.create({ data: {
               tenantId: actor.tenantId,
               orderId,
               variantId: item.variantId,
               quantity: item.quantity,
-            },
-          });
+            } });
+          }
           await tx.inventoryMovement.create({
             data: {
               tenantId: actor.tenantId,
@@ -565,6 +781,180 @@ export async function verifyAdvance(
   return getOrder(actor, orderId);
 }
 
+async function reopenPaymentRequest(
+  tx: Prisma.TransactionClient,
+  tenantId: string,
+  conversationId: string | null,
+) {
+  if (!conversationId) return;
+  const conversation = await tx.conversation.findFirst({
+    where: { id: conversationId, tenantId },
+    select: { context: true },
+  });
+  const context = conversation?.context && typeof conversation.context === "object"
+    ? conversation.context as Record<string, unknown>
+    : {};
+  const flow = context.flow && typeof context.flow === "object"
+    ? context.flow as Record<string, unknown>
+    : null;
+  const pendingPayment = flow?.pendingPayment;
+  if (!flow || !pendingPayment || typeof pendingPayment !== "object") return;
+  await tx.conversation.update({
+    where: { id: conversationId },
+    data: {
+      context: {
+        ...context,
+        flow: {
+          ...flow,
+          checkout: pendingPayment,
+          status: "WAITING_PAYMENT",
+        },
+      } as Prisma.InputJsonValue,
+    },
+  });
+}
+
+export async function rejectVoucher(
+  actor: Actor,
+  orderId: string,
+  input: { voucherId?: unknown; reason?: unknown },
+): Promise<{ order: OrderDTO; conversationId: string | null }> {
+  assertPaymentVerification(actor.role);
+  if (typeof input.voucherId !== "string" || !input.voucherId) {
+    throw new CommerceError("Comprobante no válido", 400);
+  }
+  const order = await findOwnedOrder(actor, orderId);
+  const voucher = await getPrisma().paymentVoucher.findFirst({
+    where: { id: input.voucherId, orderId, tenantId: actor.tenantId },
+  });
+  if (!voucher) throw new CommerceNotFoundError("Comprobante no encontrado");
+  if (voucher.verified) throw new CommerceConflictError("Un comprobante verificado no puede rechazarse");
+  if (voucher.rejectedAt) throw new CommerceConflictError("El comprobante ya fue rechazado");
+  const reason = cleanText(input.reason, "Motivo", 300, true)!;
+
+  await getPrisma().$transaction(async (tx) => {
+    const reservations = await tx.stockReservation.findMany({
+      where: { orderId, tenantId: actor.tenantId, status: "PROVISIONAL" },
+    });
+    for (const reservation of reservations) {
+      await tx.productVariant.update({
+        where: { id: reservation.variantId },
+        data: { stockReserved: { decrement: reservation.quantity } },
+      });
+      await tx.stockReservation.update({
+        where: { id: reservation.id },
+        data: { status: "RELEASED", releasedAt: new Date(), expiresAt: null },
+      });
+    }
+    await tx.paymentVoucher.update({
+      where: { id: voucher.id },
+      data: {
+        rejectedAt: new Date(),
+        rejectedById: actor.userId,
+        rejectionReason: reason,
+      },
+    });
+    await tx.order.update({
+      where: { id: orderId },
+      data: {
+        paymentStatus: order.requiresAdvance ? "ADVANCE_PENDING" : "PENDING",
+      },
+    });
+    await tx.orderEvent.create({
+      data: {
+        tenantId: actor.tenantId,
+        orderId,
+        type: "VOUCHER_REJECTED",
+        description: `Comprobante rechazado en la revisión final: ${reason}. Reserva provisional liberada.`,
+        amount: voucher.amountReported,
+        createdById: actor.userId,
+      },
+    });
+    await reopenPaymentRequest(tx, actor.tenantId, order.conversationId);
+  });
+  return { order: await getOrder(actor, orderId), conversationId: order.conversationId };
+}
+
+export async function expireProvisionalReservations(limit = 20): Promise<Array<{
+  tenantId: string;
+  conversationId: string | null;
+  orderNumber: number;
+}>> {
+  const expired = await getPrisma().stockReservation.findMany({
+    where: { status: "PROVISIONAL", expiresAt: { lte: new Date() } },
+    select: { orderId: true },
+    distinct: ["orderId"],
+    take: Math.max(1, Math.min(100, limit)),
+    orderBy: { expiresAt: "asc" },
+  });
+  const notifications: Array<{ tenantId: string; conversationId: string | null; orderNumber: number }> = [];
+  for (const row of expired) {
+    const result = await getPrisma().$transaction(async (tx) => {
+      const order = await tx.order.findUnique({
+        where: { id: row.orderId },
+        select: { id: true, tenantId: true, orderNumber: true, conversationId: true, paymentStatus: true },
+      });
+      if (!order) return null;
+      const reservations = await tx.stockReservation.findMany({
+        where: {
+          orderId: order.id,
+          tenantId: order.tenantId,
+          status: "PROVISIONAL",
+          expiresAt: { lte: new Date() },
+        },
+      });
+      if (!reservations.length) return null;
+      for (const reservation of reservations) {
+        await tx.productVariant.update({
+          where: { id: reservation.variantId },
+          data: { stockReserved: { decrement: reservation.quantity } },
+        });
+        await tx.stockReservation.update({
+          where: { id: reservation.id },
+          data: { status: "RELEASED", releasedAt: new Date(), expiresAt: null },
+        });
+      }
+      if (order.paymentStatus === "VOUCHER_PREVALIDATED") {
+        await tx.order.update({
+          where: { id: order.id },
+          data: { paymentStatus: "ADVANCE_PENDING" },
+        });
+      }
+      await tx.paymentVoucher.updateMany({
+        where: {
+          orderId: order.id,
+          tenantId: order.tenantId,
+          verified: false,
+          rejectedAt: null,
+          autoReviewPassed: true,
+        },
+        data: {
+          rejectedAt: new Date(),
+          rejectedById: "reservation-worker",
+          rejectionReason: "La reserva provisional venció antes de la confirmación bancaria.",
+        },
+      });
+      await tx.orderEvent.create({
+        data: {
+          tenantId: order.tenantId,
+          orderId: order.id,
+          type: "RESERVATION_EXPIRED",
+          description: "La reserva provisional venció sin confirmación bancaria y el stock fue liberado.",
+          createdById: "reservation-worker",
+        },
+      });
+      await reopenPaymentRequest(tx, order.tenantId, order.conversationId);
+      return {
+        tenantId: order.tenantId,
+        conversationId: order.conversationId,
+        orderNumber: order.orderNumber,
+      };
+    });
+    if (result) notifications.push(result);
+  }
+  return notifications;
+}
+
 export async function recordPayment(actor: Actor, orderId: string, input: { amount?: unknown; reference?: unknown }): Promise<OrderDTO> {
   assertPaymentVerification(actor.role);
   const order = await findOwnedOrder(actor, orderId);
@@ -595,7 +985,7 @@ export async function recordPayment(actor: Actor, orderId: string, input: { amou
 
 async function releaseReservations(tx: Prisma.TransactionClient, actor: Actor, orderId: string) {
   const reservations = await tx.stockReservation.findMany({
-    where: { orderId, tenantId: actor.tenantId, status: "ACTIVE" },
+    where: { orderId, tenantId: actor.tenantId, status: { in: ["ACTIVE", "PROVISIONAL"] } },
   });
   for (const reservation of reservations) {
     await tx.productVariant.update({
@@ -626,6 +1016,64 @@ export async function transitionOrder(
       throw new CommerceError("Transición no permitida", 409);
     }
     await getPrisma().$transaction(async (tx) => {
+      for (const item of order.items) {
+        const reservation = await tx.stockReservation.findUnique({
+          where: { orderId_variantId: { orderId, variantId: item.variantId } },
+        });
+        if (reservation?.status === "ACTIVE") continue;
+        if (reservation?.status === "PROVISIONAL") {
+          await tx.stockReservation.update({
+            where: { id: reservation.id },
+            data: { status: "ACTIVE", expiresAt: null },
+          });
+          continue;
+        }
+        const locked = await tx.$queryRaw<{ stockPhysical: number; stockReserved: number }[]>`
+          SELECT "stockPhysical", "stockReserved" FROM product_variants
+          WHERE id = ${item.variantId} AND "tenantId" = ${actor.tenantId} FOR UPDATE
+        `;
+        const stock = locked[0];
+        if (!stock || stock.stockPhysical - stock.stockReserved < item.quantity) {
+          throw new CommerceConflictError(`Stock insuficiente para ${item.sku} al iniciar la preparación`);
+        }
+        await tx.productVariant.update({
+          where: { id: item.variantId },
+          data: { stockReserved: { increment: item.quantity } },
+        });
+        if (reservation) {
+          await tx.stockReservation.update({
+            where: { id: reservation.id },
+            data: {
+              status: "ACTIVE",
+              quantity: item.quantity,
+              releasedAt: null,
+              expiresAt: null,
+            },
+          });
+        } else {
+          await tx.stockReservation.create({
+            data: {
+              tenantId: actor.tenantId,
+              orderId,
+              variantId: item.variantId,
+              quantity: item.quantity,
+            },
+          });
+        }
+        await tx.inventoryMovement.create({
+          data: {
+            tenantId: actor.tenantId,
+            variantId: item.variantId,
+            delta: 0,
+            previousPhysical: stock.stockPhysical,
+            newPhysical: stock.stockPhysical,
+            reason: "OTHER",
+            note: `Reserva al iniciar preparación del pedido #${order.orderNumber}`,
+            reference: `ORDER-${order.orderNumber}`,
+            createdById: actor.userId,
+          },
+        });
+      }
       await tx.order.update({ where: { id: orderId }, data: { fulfillmentStatus: "PREPARING" } });
       await tx.orderEvent.create({
         data: { tenantId: actor.tenantId, orderId, type: "PREPARATION_STARTED", description: "Preparación iniciada.", createdById: actor.userId },
@@ -691,7 +1139,12 @@ export async function transitionOrder(
 export async function getAttention(actor: Actor): Promise<AttentionItemDTO[]> {
   const [vouchers, waiting] = await Promise.all([
     getPrisma().paymentVoucher.findMany({
-      where: { tenantId: actor.tenantId, verified: false, order: { fulfillmentStatus: { not: "CANCELLED" } } },
+      where: {
+        tenantId: actor.tenantId,
+        verified: false,
+        rejectedAt: null,
+        order: { fulfillmentStatus: { not: "CANCELLED" } },
+      },
       include: { order: { select: { id: true, orderNumber: true, customerName: true } } },
       orderBy: { createdAt: "desc" },
     }),

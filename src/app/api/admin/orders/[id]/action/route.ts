@@ -1,5 +1,6 @@
 import { commerceErrorResponse } from "@/lib/commerce/http";
-import { getApiCommerceActor, recordPayment, transitionOrder, verifyAdvance } from "@/lib/commerce/service";
+import { getApiCommerceActor, recordPayment, rejectVoucher, transitionOrder, verifyAdvance } from "@/lib/commerce/service";
+import { sendMessage } from "@/lib/whatsapp/conversations";
 
 type Context = { params: Promise<{ id: string }> };
 
@@ -12,6 +13,21 @@ export async function POST(request: Request, { params }: Context) {
 
     if (action === "VERIFY_ADVANCE") {
       return Response.json({ order: await verifyAdvance(actor, id, body ?? {}) });
+    }
+    if (action === "REJECT_VOUCHER") {
+      const result = await rejectVoucher(actor, id, body ?? {});
+      if (result.conversationId) {
+        try {
+          await sendMessage(
+            actor,
+            result.conversationId,
+            `El comprobante del pedido #${result.order.orderNumber} no pudo confirmarse: ${String(body?.reason ?? "requiere corrección")}. La reserva provisional fue liberada. Envía un nuevo comprobante para continuar.`,
+          );
+        } catch (error) {
+          console.error("[orders] no se pudo notificar rechazo:", error instanceof Error ? error.message.slice(0, 160) : "error");
+        }
+      }
+      return Response.json({ order: result.order });
     }
     if (action === "RECORD_PAYMENT") {
       return Response.json({ order: await recordPayment(actor, id, body ?? {}) });

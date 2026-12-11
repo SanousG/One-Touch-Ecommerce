@@ -5,8 +5,10 @@ import { assertTenantOwner, getActiveTenantForUser, ValidationError } from "./se
 import { ForbiddenError } from "../auth/guards";
 
 export type CheckoutSettingsDTO = {
+  codPolicy: "IMMEDIATE" | "OPTIONAL" | "REQUIRED";
   codAdvanceType: "FIXED" | "PERCENTAGE";
   codAdvanceValue: string;
+  provisionalReservationMinutes: number;
   agencies: string[];
   paymentMethods: string[];
 };
@@ -39,8 +41,12 @@ export async function getTenantCheckoutSettings(tenantId: string): Promise<Check
     }),
   ]);
   return {
+    codPolicy: settings?.codPolicy === "IMMEDIATE" || settings?.codPolicy === "OPTIONAL"
+      ? settings.codPolicy
+      : "REQUIRED",
     codAdvanceType: settings?.codAdvanceType === "PERCENTAGE" ? "PERCENTAGE" : "FIXED",
     codAdvanceValue: (settings?.codAdvanceValue ?? new Prisma.Decimal(20)).toFixed(2),
+    provisionalReservationMinutes: settings?.provisionalReservationMinutes ?? 30,
     agencies: agencies.map((item) => item.name),
     paymentMethods: methods.length ? methods.map((item) => item.name) : DEFAULT_PAYMENT_METHODS,
   };
@@ -60,6 +66,9 @@ export async function updateActiveTenantCheckoutSettings(
   if (!active) throw new ForbiddenError("Seleccione un negocio");
   await assertTenantOwner(userId, active.id);
   const type = input.codAdvanceType === "PERCENTAGE" ? "PERCENTAGE" : "FIXED";
+  const policy = input.codPolicy === "IMMEDIATE" || input.codPolicy === "OPTIONAL"
+    ? input.codPolicy
+    : "REQUIRED";
   const value = Number(input.codAdvanceValue);
   if (!Number.isFinite(value) || value <= 0 || (type === "PERCENTAGE" && value > 100) || value > 100000) {
     throw new ValidationError(type === "PERCENTAGE"
@@ -67,14 +76,29 @@ export async function updateActiveTenantCheckoutSettings(
       : "El adelanto fijo debe ser mayor que 0");
   }
   const agencies = uniqueNames(input.agencies, "agencias");
+  const provisionalReservationMinutes = Number(input.provisionalReservationMinutes);
+  if (!Number.isInteger(provisionalReservationMinutes) || provisionalReservationMinutes < 5 || provisionalReservationMinutes > 1440) {
+    throw new ValidationError("La reserva provisional debe durar entre 5 y 1440 minutos");
+  }
   const paymentMethods = uniqueNames(input.paymentMethods, "métodos de pago");
   if (!paymentMethods.length) throw new ValidationError("Agregue al menos un método de pago digital");
 
   await getPrisma().$transaction(async (tx) => {
     await tx.tenantCheckoutSettings.upsert({
       where: { tenantId: active.id },
-      create: { tenantId: active.id, codAdvanceType: type, codAdvanceValue: value },
-      update: { codAdvanceType: type, codAdvanceValue: value },
+      create: {
+        tenantId: active.id,
+        codPolicy: policy,
+        codAdvanceType: type,
+        codAdvanceValue: value,
+        provisionalReservationMinutes,
+      },
+      update: {
+        codPolicy: policy,
+        codAdvanceType: type,
+        codAdvanceValue: value,
+        provisionalReservationMinutes,
+      },
     });
     await tx.shippingAgency.deleteMany({ where: { tenantId: active.id } });
     if (agencies.length) {

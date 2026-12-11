@@ -2,13 +2,13 @@ import "server-only";
 import { Prisma } from "@prisma/client";
 import { getPrisma } from "../db/prisma";
 import type { CatalogActor } from "../catalog/service";
-import { attachVoucher, createOrder } from "../commerce/service";
+import { createOrder, submitVoucherForAutomaticReview } from "../commerce/service";
 import type { CheckoutExtraction } from "../ai/openai-bot";
 import { getTenantCheckoutSettings } from "../tenants/checkout-settings";
 import { sendMessage, sendTemplateMessage } from "../whatsapp/conversations";
 import { readWhatsappImage } from "../whatsapp/media-storage";
 import { getPublishedFlowById, getPublishedFlowForProduct, type PublishedFlowRuntime } from "./service";
-import type { FlowDiagramDTO, FlowNodeDTO, FlowOption } from "./types";
+import type { CheckoutPrompt, FlowDiagramDTO, FlowNodeDTO, FlowOption } from "./types";
 
 type FlowFrame = { flowId: string; versionId: string; nodeId: string; templateIndex?: number };
 type CheckoutState = {
@@ -20,13 +20,17 @@ type CheckoutState = {
   phone: string;
   agencies: string[];
   paymentMethods: string[];
+  codPolicy: "IMMEDIATE" | "OPTIONAL" | "REQUIRED";
   codAdvanceType: "FIXED" | "PERCENTAGE";
   codAdvanceValue: string;
+  provisionalReservationMinutes: number;
   advanceRequired?: string;
   orderId?: string;
   orderNumber?: number;
   pendingField?: string;
   blockFields?: string[];
+  activePrompts?: CheckoutPrompt[];
+  customData?: Record<string, { label: string; value: string }>;
   data: CheckoutExtraction;
 };
 type FlowState = {
@@ -36,6 +40,7 @@ type FlowState = {
   frames: FlowFrame[];
   status: "ACTIVE" | "WAITING_DECISION" | "WAITING_CHECKOUT" | "WAITING_CONFIRMATION" | "WAITING_MODIFICATION" | "WAITING_PAYMENT" | "PAYMENT_UNDER_REVIEW" | "DONE";
   checkout?: CheckoutState;
+  pendingPayment?: CheckoutState;
 };
 
 type EngineInput = {
@@ -43,6 +48,7 @@ type EngineInput = {
   connectionId: string;
   conversationId: string;
   body: string;
+  location?: { latitude: number; longitude: number; name: string | null; address: string | null };
 };
 
 const MAX_STEPS = 50;
@@ -92,21 +98,21 @@ async function sendFlowTemplate(
 function checkoutMissing(data: CheckoutExtraction, checkout: CheckoutState): string[] {
   const missing: string[] = [];
   if (!data.quantity) missing.push("cantidad");
-  if (!data.customerName) missing.push("nombre completo");
+  if (!data.customerName && !data.customerFirstName) missing.push("nombre");
   if (!data.deliveryZone) missing.push("modalidad de envío: Lima, provincia o recojo");
   if (data.deliveryZone !== "PICKUP" && !data.deliveryAddress) missing.push("dirección de envío");
   if (data.deliveryZone === "PROVINCE" && !data.shippingAgency) {
     missing.push(`agencia de envío: ${checkout.agencies.join(", ") || "no hay agencias configuradas"}`);
   }
   if (!data.paymentMethod) {
-    missing.push(`método de pago: ${["Contraentrega", ...checkout.paymentMethods].join(", ")}`);
+    missing.push(`método de pago: ${paymentChoices(checkout).join(", ")}`);
   }
   return missing;
 }
 
 function nextCheckoutField(data: CheckoutExtraction): string | null {
   if (!data.quantity) return "cantidad";
-  if (!data.customerName) return "nombre";
+  if (!data.customerName && !data.customerFirstName) return "nombre";
   if (!data.deliveryZone) return "modalidad";
   if (data.deliveryZone !== "PICKUP" && !data.deliveryAddress) return "direccion";
   if (data.deliveryZone === "PROVINCE" && !data.shippingAgency) return "agencia";
@@ -115,24 +121,38 @@ function nextCheckoutField(data: CheckoutExtraction): string | null {
 }
 
 function checkoutQuestion(field: string, checkout: CheckoutState): string {
+  const customPrompt = checkout.activePrompts?.find((prompt) => `custom:${prompt.id}` === field);
+  if (customPrompt) return customPrompt.question;
+  const configuredPrompt = checkout.activePrompts?.find((prompt) => normalizedCheckoutField(prompt.systemField ?? "") === field);
+  if (configuredPrompt) return configuredPrompt.question;
   if (field === "cantidad") return `¿Cuántas unidades de ${checkout.productName} deseas comprar?`;
-  if (field === "nombre") return "¿Cuál es tu nombre completo?";
+  if (field === "nombre") return "¿Cuál es tu nombre?";
+  if (field === "apellido") return "¿Cuál es tu apellido?";
   if (field === "modalidad") return "¿La entrega será delivery en Lima, envío a provincia o recojo?";
   if (field === "direccion") return checkout.data.deliveryZone === "PROVINCE"
     ? "¿Cuál es la dirección de destino en provincia?"
     : "¿Cuál es la dirección del delivery en Lima?";
+  if (field === "distrito") return "¿En qué distrito será la entrega?";
+  if (field === "referencia") return "¿Qué referencia podemos usar para ubicar la dirección?";
+  if (field === "ubicacion") return "Comparte tu ubicación actual usando el botón de ubicación de WhatsApp.";
   if (field === "agencia") return checkout.agencies.length
     ? `¿Qué agencia prefieres: ${checkout.agencies.join(", ")}?`
     : "No hay agencias configuradas para provincia. ¿Prefieres delivery en Lima o recojo?";
-  if (field === "pago") return `¿Cómo deseas pagar: ${["Contraentrega", ...checkout.paymentMethods].join(", ")}?`;
+  if (field === "pago") return `¿Cómo deseas pagar: ${paymentChoices(checkout).join(", ")}?`;
   return "Indícame el dato solicitado para continuar.";
 }
 
 function checkoutFieldComplete(field: string, checkout: CheckoutState): boolean {
+  if (field.startsWith("custom:")) return Boolean(checkout.customData?.[field.slice(7)]?.value);
   if (field === "cantidad") return Boolean(checkout.data.quantity);
-  if (field === "nombre") return Boolean(checkout.data.customerName);
+  if (field === "nombre") return Boolean(checkout.data.customerName || checkout.data.customerFirstName);
+  if (field === "apellido") return Boolean(checkout.data.customerLastName);
   if (field === "modalidad") return Boolean(checkout.data.deliveryZone);
   if (field === "direccion") return checkout.data.deliveryZone === "PICKUP" || Boolean(checkout.data.deliveryAddress);
+  if (field === "distrito") return checkout.data.deliveryZone === "PICKUP" || Boolean(checkout.data.deliveryDistrict);
+  if (field === "referencia") return checkout.data.deliveryZone === "PICKUP" || Boolean(checkout.data.deliveryReference);
+  if (field === "ubicacion") return checkout.data.deliveryZone === "PICKUP"
+    || (checkout.data.deliveryLatitude !== null && checkout.data.deliveryLongitude !== null);
   if (field === "agencia") return checkout.data.deliveryZone !== "PROVINCE" || Boolean(checkout.data.shippingAgency);
   if (field === "pago") return Boolean(checkout.data.paymentMethod);
   return true;
@@ -142,13 +162,27 @@ function normalizedCheckoutField(field: string) {
   return field === "entrega" ? "direccion" : field;
 }
 
+function paymentChoices(checkout: CheckoutState): string[] {
+  const cod = checkout.codPolicy === "OPTIONAL"
+    ? ["Contraentrega sin adelanto", "Contraentrega con adelanto"]
+    : checkout.codPolicy === "REQUIRED"
+      ? ["Contraentrega con adelanto"]
+      : ["Contraentrega"];
+  return [...cod, ...checkout.paymentMethods];
+}
+
 function nextFieldInBlock(checkout: CheckoutState, after?: string): string | null {
-  const fields = (checkout.blockFields ?? []).map(normalizedCheckoutField);
+  const fields = checkout.activePrompts?.length
+    ? checkout.activePrompts.map((prompt) =>
+        prompt.systemField ? normalizedCheckoutField(prompt.systemField) : `custom:${prompt.id}`
+      )
+    : (checkout.blockFields ?? []).map(normalizedCheckoutField);
   const start = after ? Math.max(0, fields.indexOf(after) + 1) : 0;
   for (let index = start; index < fields.length; index += 1) {
     const field = fields[index];
     if (
       (field === "direccion" && checkout.data.deliveryZone === "PICKUP") ||
+      (["distrito", "referencia", "ubicacion"].includes(field) && checkout.data.deliveryZone === "PICKUP") ||
       (field === "agencia" && checkout.data.deliveryZone !== "PROVINCE")
     ) continue;
     if (!checkoutFieldComplete(field, checkout)) return field;
@@ -170,29 +204,42 @@ async function checkoutSummary(tenantId: string, checkout: CheckoutState) {
   const delivery = checkout.data.deliveryZone === "PICKUP"
     ? "Recojo"
     : checkout.data.deliveryZone === "PROVINCE" ? "Envío a provincia" : "Envío en Lima";
-  const isCod = normalizedText(checkout.data.paymentMethod ?? "") === "contraentrega";
+  const normalizedPayment = normalizedText(checkout.data.paymentMethod ?? "");
+  const isCod = normalizedPayment.startsWith("contraentrega");
+  const codWithAdvance = checkout.codPolicy === "REQUIRED"
+    || (checkout.codPolicy === "OPTIONAL" && normalizedPayment.includes("con adelanto"));
   const configuredAdvance = new Prisma.Decimal(checkout.codAdvanceValue);
-  const advance = isCod
+  const advance = isCod && codWithAdvance
     ? (checkout.codAdvanceType === "PERCENTAGE"
         ? subtotalDecimal.mul(configuredAdvance).div(100)
         : configuredAdvance)
-    : subtotalDecimal;
+    : isCod ? new Prisma.Decimal(0) : subtotalDecimal;
   checkout.advanceRequired = (advance.gt(subtotalDecimal) ? subtotalDecimal : advance).toFixed(2);
   return [
     "Resumen de tu pedido:",
     `• Producto: ${checkout.productName}`,
     `• Variante: ${checkout.variantName}`,
     `• Cantidad: ${quantity}`,
-    `• Cliente: ${checkout.data.customerName}`,
+    `• Cliente: ${checkout.data.customerFirstName
+      ? [checkout.data.customerFirstName, checkout.data.customerLastName].filter(Boolean).join(" ")
+      : checkout.data.customerName}`,
     `• Entrega: ${delivery}`,
     ...(checkout.data.deliveryZone === "PICKUP" ? [] : [`• Dirección: ${checkout.data.deliveryAddress}`]),
+    ...(checkout.data.deliveryDistrict ? [`• Distrito: ${checkout.data.deliveryDistrict}`] : []),
+    ...(checkout.data.deliveryReference ? [`• Referencia: ${checkout.data.deliveryReference}`] : []),
+    ...(checkout.data.deliveryLatitude !== null && checkout.data.deliveryLongitude !== null
+      ? [`• Ubicación: ${checkout.data.deliveryLatitude}, ${checkout.data.deliveryLongitude}`]
+      : []),
     ...(checkout.data.deliveryZone === "PROVINCE" ? [`• Agencia: ${checkout.data.shippingAgency}`] : []),
     `• Pago: ${checkout.data.paymentMethod}`,
+    ...Object.values(checkout.customData ?? {}).map((item) => `• ${item.label}: ${item.value}`),
     `• Subtotal: S/ ${subtotal}`,
-    `• Pago requerido para validar: S/ ${checkout.advanceRequired}`,
+    ...(new Prisma.Decimal(checkout.advanceRequired).gt(0)
+      ? [`• Pago requerido para validar: S/ ${checkout.advanceRequired}`]
+      : ["• No requiere adelanto"]),
     ...(checkout.data.deliveryZone === "PICKUP" ? [] : ["• Envío: por confirmar"]),
     "",
-    "Responde CONFIRMAR para crear el pedido pendiente y enviar tu comprobante, MODIFICAR para corregir datos o CANCELAR.",
+    `Responde CONFIRMAR para crear el pedido${new Prisma.Decimal(checkout.advanceRequired).gt(0) ? " y enviar tu comprobante" : ""}, MODIFICAR para corregir datos o CANCELAR.`,
   ].join("\n");
 }
 
@@ -435,14 +482,29 @@ export async function runFlowEngine(input: EngineInput): Promise<{ handled: bool
       state.status = "ACTIVE";
     } else {
       try {
-        const { extractCheckoutData } = await import("../ai/openai-bot");
-        checkout.data = await extractCheckoutData({
-          message: input.body,
-          current: checkout.data,
-          agencies: checkout.agencies,
-          paymentMethods: checkout.paymentMethods,
-          requestedField: checkout.pendingField,
-        });
+        if (checkout.pendingField === "ubicacion" && input.location) {
+          checkout.data.deliveryLatitude = input.location.latitude;
+          checkout.data.deliveryLongitude = input.location.longitude;
+          checkout.data.deliveryAddress ||= input.location.address;
+        }
+        if (checkout.pendingField?.startsWith("custom:")) {
+          const customId = checkout.pendingField.slice(7);
+          const prompt = checkout.activePrompts?.find((item) => item.id === customId);
+          const value = input.body.trim().slice(0, 600);
+          if (prompt && value) {
+            checkout.customData ??= {};
+            checkout.customData[customId] = { label: prompt.label, value };
+          }
+        } else if (checkout.pendingField !== "ubicacion" || !input.location) {
+          const { extractCheckoutData } = await import("../ai/openai-bot");
+          checkout.data = await extractCheckoutData({
+            message: input.body,
+            current: checkout.data,
+            agencies: checkout.agencies,
+            paymentMethods: paymentChoices(checkout),
+            requestedField: checkout.pendingField,
+          });
+        }
         if (checkout.data.deliveryZone === "PROVINCE" && checkout.agencies.length === 0) {
           checkout.data.deliveryZone = null;
           checkout.data.shippingAgency = null;
@@ -467,6 +529,7 @@ export async function runFlowEngine(input: EngineInput): Promise<{ handled: bool
           }
           checkout.pendingField = undefined;
           checkout.blockFields = undefined;
+          checkout.activePrompts = undefined;
           const frame = state.frames[state.frames.length - 1];
           const runtime = frame ? await getPublishedFlowById(input.tenantId, frame.flowId) : null;
           const node = runtime?.diagram.nodes.find((item) => item.id === frame?.nodeId);
@@ -520,34 +583,55 @@ export async function runFlowEngine(input: EngineInput): Promise<{ handled: bool
       return { handled: true, steps: 0, waitingDecision: false };
     }
     try {
+      const normalizedPayment = normalizedText(checkout.data.paymentMethod ?? "");
+      const isCod = normalizedPayment.startsWith("contraentrega");
+      const requiresAdvance = new Prisma.Decimal(checkout.advanceRequired ?? 0).gt(0);
+      const customerName = checkout.data.customerFirstName
+        ? [checkout.data.customerFirstName, checkout.data.customerLastName].filter(Boolean).join(" ").trim()
+        : checkout.data.customerName!;
       const order = await createOrder(
         actor,
         {
-          customerName: checkout.data.customerName!,
+          customerName,
+          customerFirstName: checkout.data.customerFirstName,
+          customerLastName: checkout.data.customerLastName,
           customerPhone: checkout.phone,
           deliveryMode: checkout.data.deliveryZone === "PICKUP" ? "PICKUP" : "LOCAL",
           deliveryAddress: checkout.data.deliveryZone === "PICKUP" ? null : checkout.data.deliveryAddress,
+          deliveryDistrict: checkout.data.deliveryDistrict,
+          deliveryReference: checkout.data.deliveryReference,
+          deliveryLatitude: checkout.data.deliveryLatitude,
+          deliveryLongitude: checkout.data.deliveryLongitude,
           shippingCost: 0,
           shippingKnown: checkout.data.deliveryZone === "PICKUP",
-          paymentMethod: normalizedText(checkout.data.paymentMethod ?? "") === "contraentrega"
-            ? "CASH_ON_DELIVERY"
-            : "TRANSFER",
-          requiresAdvance: true,
-          advanceRequired: checkout.advanceRequired!,
-          notes: checkout.data.deliveryZone === "PROVINCE"
-            ? `Envío a provincia por ${checkout.data.shippingAgency}; costo por confirmar. Pago elegido: ${checkout.data.paymentMethod}.`
-            : `Pago elegido: ${checkout.data.paymentMethod}.`,
+          paymentMethod: isCod ? "CASH_ON_DELIVERY" : "TRANSFER",
+          requiresAdvance,
+          advanceRequired: requiresAdvance ? checkout.advanceRequired! : undefined,
+          notes: [
+            checkout.data.deliveryZone === "PROVINCE"
+              ? `Envío a provincia por ${checkout.data.shippingAgency}; costo por confirmar. Pago elegido: ${checkout.data.paymentMethod}.`
+              : `Pago elegido: ${checkout.data.paymentMethod}.`,
+            ...Object.values(checkout.customData ?? {}).map((item) => `${item.label}: ${item.value}.`),
+          ].join("\n"),
           items: [{ variantId: checkout.variantId, quantity: checkout.data.quantity! }],
         },
         checkout.idempotencyKey,
-        { conversationId: input.conversationId, origin: "CHATBOT", reserveStock: false },
+        {
+          conversationId: input.conversationId,
+          origin: "CHATBOT",
+          reserveStock: isCod && !requiresAdvance && checkout.codPolicy === "IMMEDIATE",
+        },
       );
       checkout.orderId = order.id;
       checkout.orderNumber = order.orderNumber;
       await sendMessage(
         actor,
         input.conversationId,
-        `Pedido #${order.orderNumber} creado como pendiente. El stock se reservará cuando un operador valide el pago.`,
+        requiresAdvance
+          ? `Pedido #${order.orderNumber} creado. Envía el comprobante para realizar la revisión preliminar y reservar stock.`
+          : checkout.codPolicy === "IMMEDIATE" && isCod
+            ? `Pedido #${order.orderNumber} confirmado. El stock quedó reservado para pago contraentrega.`
+            : `Pedido #${order.orderNumber} registrado sin adelanto. El stock no está garantizado hasta su preparación.`,
       );
       const frame = state.frames[state.frames.length - 1];
       const runtime = frame ? await getPublishedFlowById(input.tenantId, frame.flowId) : null;
@@ -557,7 +641,8 @@ export async function runFlowEngine(input: EngineInput): Promise<{ handled: bool
         frame.nodeId = target.id;
         state.status = "ACTIVE";
       } else {
-        state.status = "WAITING_PAYMENT";
+        state.status = requiresAdvance ? "WAITING_PAYMENT" : "DONE";
+        if (!requiresAdvance) state.checkout = undefined;
       }
     } catch (error) {
       await sendMessage(actor, input.conversationId, `No se pudo crear el pedido: ${error instanceof Error ? error.message : "error de validación"}.`);
@@ -592,7 +677,7 @@ export async function runFlowEngine(input: EngineInput): Promise<{ handled: bool
         await sendMessage(actor, input.conversationId, "No pude leer la imagen. Intenta enviar nuevamente el comprobante.");
         return { handled: true, steps: 0, waitingDecision: false };
       }
-      await attachVoucher(
+      const review = await submitVoucherForAutomaticReview(
         actor,
         checkout.orderId,
         {
@@ -601,16 +686,27 @@ export async function runFlowEngine(input: EngineInput): Promise<{ handled: bool
           mimeType: stored.mimeType,
           sizeBytes: stored.bytes.length,
         },
+        stored.bytes,
         { amountReported: checkout.advanceRequired, reference: "Recibido por WhatsApp" },
+        checkout.provisionalReservationMinutes,
       );
-      state.status = "PAYMENT_UNDER_REVIEW";
+      if (!review.passed) {
+        state.status = "WAITING_PAYMENT";
+        await sendMessage(
+          actor,
+          input.conversationId,
+          `No pudimos aprobar preliminarmente el comprobante: ${review.notes} Envía una nueva foto legible para continuar.`,
+        );
+        await saveState(input, state);
+        return { handled: true, steps: 0, waitingDecision: false };
+      }
       await sendMessage(
         actor,
         input.conversationId,
-        `Comprobante recibido para el pedido #${checkout.orderNumber}. Está pendiente de validación manual; todavía no se reservó stock.`,
+        `Comprobante del pedido #${checkout.orderNumber} aprobado en la revisión preliminar. El stock quedó reservado provisionalmente; el pago aún requiere confirmación bancaria final.`,
       );
-      await saveState(input, state);
-      return { handled: true, steps: 0, waitingDecision: false };
+      state.pendingPayment = { ...checkout };
+      await advanceAfterCheckout(input, state, checkout);
     }
   } else if (state.status === "PAYMENT_UNDER_REVIEW") {
     const checkout = state.checkout;
@@ -693,24 +789,36 @@ export async function runFlowEngine(input: EngineInput): Promise<{ handled: bool
           phone: contact?.contact.phone || contact?.contact.externalId || "",
           agencies: checkoutSettings.agencies,
           paymentMethods: checkoutSettings.paymentMethods,
+          codPolicy: checkoutSettings.codPolicy,
           codAdvanceType: checkoutSettings.codAdvanceType,
           codAdvanceValue: checkoutSettings.codAdvanceValue,
+          provisionalReservationMinutes: checkoutSettings.provisionalReservationMinutes,
           data: {
             quantity: null,
             customerName: null,
+            customerFirstName: null,
+            customerLastName: null,
             deliveryAddress: null,
+            deliveryDistrict: null,
+            deliveryReference: null,
+            deliveryLatitude: null,
+            deliveryLongitude: null,
             deliveryZone: null,
             shippingAgency: null,
             paymentMethod: null,
           },
         };
       }
-      state.checkout.blockFields = node.config.checkoutFields.length
-        ? node.config.checkoutFields
-        : ["cantidad"];
+      state.checkout.activePrompts = node.config.checkoutPrompts?.length
+        ? node.config.checkoutPrompts
+        : undefined;
+      state.checkout.blockFields = state.checkout.activePrompts
+        ? undefined
+        : node.config.checkoutFields.length ? node.config.checkoutFields : ["cantidad"];
       const field = nextFieldInBlock(state.checkout);
       if (!field) {
         state.checkout.blockFields = undefined;
+        state.checkout.activePrompts = undefined;
         const target = nextNode(runtime.diagram, node.id);
         if (!target) state.status = "DONE";
         else frame.nodeId = target.id;
@@ -742,6 +850,13 @@ export async function runFlowEngine(input: EngineInput): Promise<{ handled: bool
 
     if (node.type === "PAYMENT_PROOF") {
       if (!state.checkout?.orderId) { state.status = "DONE"; break; }
+      if (!state.checkout.advanceRequired || new Prisma.Decimal(state.checkout.advanceRequired).lte(0)) {
+        const target = nextNode(runtime.diagram, node.id);
+        state.checkout = undefined;
+        if (!target) state.status = "DONE";
+        else frame.nodeId = target.id;
+        continue;
+      }
       state.checkout.nodeId = node.id;
       await sendMessage(actor, input.conversationId, `Envía una foto del comprobante por S/ ${state.checkout.advanceRequired}.`);
       state.status = "WAITING_PAYMENT";

@@ -732,7 +732,12 @@ function buildDedupeKey(connectionId: string, eventName: string, payload: unknow
 
 type NormalizedEventLike = { type: string };
 
-type InboundResult = { conversationId: string; body: string; created: boolean };
+type InboundResult = {
+  conversationId: string;
+  body: string;
+  created: boolean;
+  location?: { latitude: number; longitude: number; name: string | null; address: string | null };
+};
 
 async function applyNormalizedEvents(connection: WhatsAppConnection, normalized: NormalizedEventLike[]): Promise<{ handled: boolean; inbound: InboundResult | null }> {
   let handled = false;
@@ -813,6 +818,7 @@ export async function ingestWebhook(connection: WhatsAppConnection, payload: unk
           connectionId: connection.id,
           conversationId: inbound.conversationId,
           body: inbound.body,
+          location: inbound.location,
         });
         flowHandled = result.handled;
       } catch (error) {
@@ -976,6 +982,15 @@ async function handleIncomingMessage(connection: WhatsAppConnection, item: Norma
       mediaState = { type: "image", status: "unavailable" } as Prisma.InputJsonValue;
     }
   }
+  if (item.location) {
+    mediaState = {
+      type: "location",
+      latitude: item.location.latitude,
+      longitude: item.location.longitude,
+      name: item.location.name,
+      address: item.location.address,
+    } as Prisma.InputJsonValue;
+  }
 
   if (!conversation) {
     try {
@@ -1086,7 +1101,7 @@ async function handleIncomingMessage(connection: WhatsAppConnection, item: Norma
     created = false;
   }
 
-  return { conversationId: conversation.id, body: item.body || "", created };
+  return { conversationId: conversation.id, body: item.body || "", created, location: item.location };
 }
 
 async function handleStatusUpdate(connection: WhatsAppConnection, item: { externalId: string; status: string; providerStatus: string }) {

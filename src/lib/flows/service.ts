@@ -85,7 +85,7 @@ function toTemplateDTO(template: {
   updatedAt: Date;
   image?: { mimeType: string } | null;
   media?: { mimeType: string; fileName: string } | null;
-}): TemplateDTO {
+}, usedInFlows: TemplateDTO["usedInFlows"] = []): TemplateDTO {
   return {
     id: template.id,
     name: template.name,
@@ -99,6 +99,7 @@ function toTemplateDTO(template: {
     imageUrl: template.imageId ? `/api/admin/products/images/${template.imageId}/file` : null,
     imageMimeType: template.image?.mimeType ?? null,
     isActive: template.isActive,
+    usedInFlows,
     createdAt: template.createdAt.toISOString(),
     updatedAt: template.updatedAt.toISOString(),
   };
@@ -293,15 +294,60 @@ export async function deleteTemplateType(actor: Actor, typeId: string): Promise<
 
 export async function listTemplates(actor: Actor): Promise<TemplateDTO[]> {
   await ensureDefaultTemplateTypes(actor.tenantId);
-  const rows = await getPrisma().messageTemplate.findMany({
-    where: { tenantId: actor.tenantId },
-    include: {
-      image: { select: { mimeType: true } },
-      media: { select: { mimeType: true, fileName: true } },
-    },
-    orderBy: { createdAt: "desc" },
-  });
-  return rows.map(toTemplateDTO);
+  const [rows, flows] = await Promise.all([
+    getPrisma().messageTemplate.findMany({
+      where: { tenantId: actor.tenantId },
+      include: {
+        image: { select: { mimeType: true } },
+        media: { select: { mimeType: true, fileName: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    }),
+    getPrisma().salesFlow.findMany({
+      where: { tenantId: actor.tenantId },
+      select: {
+        id: true,
+        name: true,
+        scope: true,
+        product: { select: { name: true } },
+        draftVersionId: true,
+        publishedVersionId: true,
+        draft: { select: { id: true, nodes: true } },
+        published: { select: { id: true, nodes: true } },
+      },
+    }),
+  ]);
+  const usage = new Map<string, Map<string, TemplateDTO["usedInFlows"][number]>>();
+  const templateIdsInNodes = (nodes: Prisma.JsonValue): Set<string> => {
+    const ids = new Set<string>();
+    if (!Array.isArray(nodes)) return ids;
+    for (const value of nodes) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const config = (value as Record<string, unknown>).config;
+      if (!config || typeof config !== "object" || Array.isArray(config)) continue;
+      const templateIds = (config as Record<string, unknown>).templateIds;
+      if (!Array.isArray(templateIds)) continue;
+      for (const id of templateIds) if (typeof id === "string") ids.add(id);
+    }
+    return ids;
+  };
+  for (const flow of flows) {
+    const draftIds = flow.draft ? templateIdsInNodes(flow.draft.nodes) : new Set<string>();
+    const publishedIds = flow.published ? templateIdsInNodes(flow.published.nodes) : new Set<string>();
+    for (const templateId of new Set([...draftIds, ...publishedIds])) {
+      const byFlow = usage.get(templateId) ?? new Map<string, TemplateDTO["usedInFlows"][number]>();
+      byFlow.set(flow.id, {
+        flowId: flow.id,
+        flowName: flow.name,
+        scope: flow.scope,
+        productName: flow.product?.name ?? null,
+        draft: draftIds.has(templateId) && flow.draftVersionId !== flow.publishedVersionId,
+        published: publishedIds.has(templateId),
+      });
+      usage.set(templateId, byFlow);
+    }
+  }
+  return rows.map((row) => toTemplateDTO(row, [...(usage.get(row.id)?.values() ?? [])]));
 }
 
 export async function createTemplate(actor: Actor, input: Record<string, unknown>): Promise<TemplateDTO> {
@@ -527,7 +573,7 @@ export async function createFlow(actor: Actor, input: Record<string, unknown>): 
           config: {
             label: "Inicio",
             templateIds: [], question: "", options: [], fallbackLabel: "",
-            globalFlowId: "", checkoutFields: [], endMode: "FINISH", finalTemplateId: "",
+            globalFlowId: "", checkoutFields: [], checkoutPrompts: [], endMode: "FINISH", finalTemplateId: "",
           },
         },
         {
@@ -537,7 +583,7 @@ export async function createFlow(actor: Actor, input: Record<string, unknown>): 
           config: {
             label: "Cierre",
             templateIds: [], question: "", options: [], fallbackLabel: "",
-            globalFlowId: "", checkoutFields: [], endMode: "FINISH", finalTemplateId: "",
+            globalFlowId: "", checkoutFields: [], checkoutPrompts: [], endMode: "FINISH", finalTemplateId: "",
           },
         },
       ],
@@ -713,7 +759,11 @@ export async function generateFlowDraftWithAI(
         allowImage: Boolean(image),
         allowVideo: Boolean(video),
       });
-    } catch {
+    } catch (error) {
+      console.error(
+        "[flow-ai] no se pudo generar el plan:",
+        error instanceof Error ? error.message.slice(0, 300) : "error desconocido",
+      );
       throw new FlowInputError("La IA no pudo generar un flujo válido. Intente nuevamente con instrucciones más específicas.");
     }
   }
@@ -830,43 +880,34 @@ export async function generateFlowDraftWithAI(
       const y = 40 + index * 190;
       const nodeType = option.templateType === "CHECKOUT" ? "CHECKOUT" as const : "MESSAGE" as const;
       if (nodeType === "CHECKOUT") {
-        const fields = [
-          ["cantidad", "Cantidad"],
-          ["nombre", "Nombre completo"],
-          ["modalidad", "Modalidad de entrega"],
-          ["entrega", "Dirección"],
-          ["agencia", "Agencia"],
-          ["pago", "Método de pago"],
-        ] as const;
-        const fieldIds = fields.map(([field]) => `${nodeId}_${field}`);
-        fields.forEach(([field, label], fieldIndex) => {
-          nodes.push({
-            id: fieldIds[fieldIndex],
-            type: "CHECKOUT_FIELD",
-            position: { x: 930 + fieldIndex * 270, y },
-            config: { ...defaultConfig("CHECKOUT_FIELD"), label, checkoutFields: [field] },
-          });
-          if (fieldIndex > 0) {
-            edges.push({
-              id: `ai_edge_${nodeId}_${fieldIndex}`,
-              source: fieldIds[fieldIndex - 1],
-              target: fieldIds[fieldIndex],
-            });
-          }
+        const captureId = `${nodeId}_data`;
+        const checkoutPrompts = [
+          { id: `${nodeId}_quantity`, label: "Cantidad", question: "¿Cuántas unidades deseas comprar?", systemField: "cantidad" },
+          { id: `${nodeId}_name`, label: "Nombre completo", question: "¿Cuál es tu nombre completo?", systemField: "nombre" },
+          { id: `${nodeId}_delivery_mode`, label: "Modalidad de entrega", question: "¿La entrega será por delivery en Lima, envío a provincia o recojo?", systemField: "modalidad" },
+          { id: `${nodeId}_address`, label: "Dirección de entrega", question: "¿Cuál es la dirección completa de entrega?", systemField: "entrega" },
+          { id: `${nodeId}_agency`, label: "Agencia de envío", question: "¿Por qué agencia deseas recibir tu pedido?", systemField: "agencia" },
+          { id: `${nodeId}_payment`, label: "Método de pago", question: "¿Qué método de pago deseas utilizar?", systemField: "pago" },
+        ];
+        nodes.push({
+          id: captureId,
+          type: "CHECKOUT_FIELD",
+          position: { x: 930, y },
+          config: { ...defaultConfig("CHECKOUT_FIELD"), label: "Datos del pedido", checkoutPrompts },
         });
         const summaryId = `${nodeId}_summary`;
         const confirmationId = `${nodeId}_confirmation`;
         const proofId = `${nodeId}_proof`;
         const endId = `ai_end_${index + 1}`;
         nodes.push(
-          { id: summaryId, type: "ORDER_SUMMARY", position: { x: 930 + fields.length * 270, y }, config: { ...defaultConfig("ORDER_SUMMARY"), label: "Resumen del pedido" } },
-          { id: confirmationId, type: "ORDER_CONFIRMATION", position: { x: 930 + (fields.length + 1) * 270, y }, config: { ...defaultConfig("ORDER_CONFIRMATION"), label: "Confirmar pedido" } },
-          { id: proofId, type: "PAYMENT_PROOF", position: { x: 930 + (fields.length + 2) * 270, y }, config: { ...defaultConfig("PAYMENT_PROOF"), label: "Comprobante de pago" } },
-          { id: endId, type: "END", position: { x: 930 + (fields.length + 3) * 270, y }, config: { ...defaultConfig("END"), label: "Continuar con BOT" } },
+          { id: summaryId, type: "ORDER_SUMMARY", position: { x: 1200, y }, config: { ...defaultConfig("ORDER_SUMMARY"), label: "Resumen del pedido" } },
+          { id: confirmationId, type: "ORDER_CONFIRMATION", position: { x: 1470, y }, config: { ...defaultConfig("ORDER_CONFIRMATION"), label: "Confirmar pedido" } },
+          { id: proofId, type: "PAYMENT_PROOF", position: { x: 1740, y }, config: { ...defaultConfig("PAYMENT_PROOF"), label: "Comprobante de pago" } },
+          { id: endId, type: "END", position: { x: 2010, y }, config: { ...defaultConfig("END"), label: "Continuar con BOT" } },
         );
         edges.push(
-          { id: `ai_edge_option_${index + 1}`, source: "ai_decision", sourceHandle: `ai_option_${index + 1}`, target: fieldIds[0] },
-          { id: `ai_edge_${nodeId}_summary`, source: fieldIds[fieldIds.length - 1], target: summaryId },
+          { id: `ai_edge_option_${index + 1}`, source: "ai_decision", sourceHandle: `ai_option_${index + 1}`, target: captureId },
+          { id: `ai_edge_${nodeId}_summary`, source: captureId, target: summaryId },
           { id: `ai_edge_${nodeId}_confirmation`, source: summaryId, target: confirmationId },
           { id: `ai_edge_${nodeId}_proof`, source: confirmationId, target: proofId },
           { id: `ai_edge_end_${index + 1}`, source: proofId, target: endId },

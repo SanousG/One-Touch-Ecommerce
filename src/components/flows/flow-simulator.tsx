@@ -186,7 +186,11 @@ function NodePreview({
     return (
       <div className="flex flex-col gap-2">
         <p className="text-sm font-semibold">{node.config.label}</p>
-        <p className="text-xs text-muted">Solicita: {node.config.checkoutFields[0] || "campo sin configurar"}</p>
+        <p className="text-xs text-muted">
+          Solicita: {node.config.checkoutPrompts.length
+            ? node.config.checkoutPrompts.map((prompt) => prompt.label || "Sin nombre").join(", ")
+            : node.config.checkoutFields.join(", ") || "campo sin configurar"}
+        </p>
         <button type="button" onClick={() => move()} className="self-start rounded-lg bg-orange-500 px-3 py-2 text-xs font-semibold text-white">Responder y continuar</button>
       </div>
     );

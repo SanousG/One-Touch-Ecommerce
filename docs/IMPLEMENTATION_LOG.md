@@ -179,6 +179,46 @@ Se agregó la opción **«Conectar con QR»** en `/dashboard/configuracion/whats
 - El borrado también intenta eliminar la sesión en WasenderAPI mediante `DELETE /api/whatsapp-sessions/{id}` (método opcional `deleteSession` del proveedor, con el PAT solo en servidor). Si la eliminación remota falla, el borrado local continúa para no dejar la conexión atascada. Se agregó `deleteWasenderSession` en `sessions.ts`.
 - **Limpieza real ejecutada:** se eliminó la sesión huérfana `134775` («Ecommerce - Yeltsin», `logged_out`) que quedó en Wasender tras borrar su conexión local. Respuesta HTTP 204; verificado que ya no aparece.
 - **Renovación de QR:** se agregó el botón **«Generar nuevo QR»** en el modal de vinculación, que llama a `POST /api/admin/whatsapp/sessions/[id]/regenerate`. El proveedor ejecuta `POST /api/whatsapp-sessions/{id}/restart` (respaldos: `connect`, `qr-code`, `qr`, `qrcode`) y devuelve un QR fresco convertido a PNG local. Para recuperar el modal de una conexión pendiente tras recargar la página, se agregó el botón **«Ver QR»** en la tarjeta de cada conexión no conectada. El polling conserva el QR mostrado si el proveedor no devuelve uno nuevo de inmediato.
+### CH. Scroll interno en propiedades
+
+El modal de propiedades utiliza una altura fija de `90dvh`; su encabezado permanece visible y el cuerpo del inspector tiene desplazamiento vertical propio con `overscroll-contain`. Esto permite acceder a configuraciones largas, como múltiples preguntas de checkout, sin desplazar la página exterior.
+
+### CG. Uso de plantillas en flujos
+
+El listado de Plantillas calcula referencias desde los nodos de las versiones borrador y publicadas de cada flujo del tenant. Cada plantilla muestra `Sin uso` o la cantidad y nombres de los flujos que la utilizan, indicando si la referencia corresponde al borrador, a la versión publicada o a ambas. El diálogo de eliminación repite esta advertencia.
+
+### CF. Editor de flujo a pantalla disponible
+
+El editor compensa el padding del shell del dashboard y ocupa exactamente el espacio entre el encabezado global y el borde inferior usando `100dvh`. La página exterior ya no necesita scroll; React Flow controla el desplazamiento, zoom y paneo del lienzo, mientras únicamente el historial interno del chat conserva scroll propio.
+
+### CE. Alcance restringido del diseñador IA
+
+El asistente conversacional se limita explícitamente a diagramas de flujos de venta y plantillas asociadas a bloques Mensaje. Su contrato estructurado solo admite operaciones sobre nodos y conexiones; no recibe herramientas ni contexto de pedidos, clientes, conversaciones, inventario, pagos, configuración, WhatsApp, archivos, credenciales, base de datos o código. Toda solicitud fuera de alcance devuelve `NO_CHANGE`.
+
+### CD. Eliminación de conexiones
+
+Al seleccionar una arista del diagrama se abre un modal que muestra los bloques de origen y destino y permite eliminar únicamente la línea. El asistente conversacional incorpora la acción estructurada `DELETE_CONNECTION`, por lo que también acepta instrucciones para desconectar dos bloques sin eliminarlos.
+
+### CC. Historial persistente por flujo
+
+La conversación del diseñador IA se conserva en `localStorage` con una clave independiente por flujo. Se restauran hasta 100 mensajes al recargar la página o después de desmontar temporalmente el panel al usar el simulador. La validación de lectura descarta entradas malformadas y evita que el primer render sobrescriba el historial existente.
+
+### CB. Asistente lateral y propiedades modales
+
+El chat de diseño permanece montado en el panel lateral derecho, conserva el historial mientras se trabaja y deja visible el lienzo. Al seleccionar o crear un nodo, su inspector se abre en un modal amplio; al cerrarlo se regresa al chat sin perder la conversación. El simulador puede ocupar temporalmente el panel lateral y el botón `Diseñar con IA` vuelve al asistente.
+
+### CA. Diseñador conversacional de flujos
+
+El botón `Diseñar con IA` abre un chat guiado en lugar del formulario de generación completa. El asistente recibe el diagrama actual, plantillas y conversación reciente; ejecuta como máximo una acción estructurada por turno (`ADD_BLOCK`, `UPDATE_BLOCK`, `DELETE_BLOCK`, `CONNECT_BLOCKS` o `NO_CHANGE`) y pregunta por el siguiente bloque. Los cambios aparecen en el lienzo sin guardar ni publicar automáticamente. Los bloques Mensaje pueden reutilizar o crear plantillas, las decisiones incluyen opciones y los campos de checkout admiten preguntas personalizadas.
+
+### BZ. Generación IA estructurada y checkout consolidado
+
+La generación de flujos usa salida estructurada `json_schema`, exige una rama `CHECKOUT` y reintenta una vez ante respuestas incompletas o errores transitorios. Los errores reales se registran en servidor sin exponer secretos al usuario. Los flujos nuevos crean un único bloque `CHECKOUT_FIELD` con las seis preguntas editables, seguido por resumen, confirmación y comprobante, evitando seis nodos redundantes.
+
+### BY. Preguntas personalizadas de checkout
+
+`CHECKOUT_FIELD` dejó de limitar la edición a casillas predeterminadas. Cada bloque permite agregar hasta 12 datos con nombre, pregunta redactada por el negocio y asociación opcional a un dato estructural del pedido. Las respuestas personalizadas se conservan en el contexto, aparecen en el resumen y se registran en las notas del pedido. Las configuraciones anteriores con `checkoutFields` continúan siendo compatibles.
+
 ### BX. Múltiples datos por bloque de checkout
 
 `CHECKOUT_FIELD` permite seleccionar uno o varios datos en orden. El runtime conserva `blockFields` y `pendingField`, pregunta cada valor por separado dentro del mismo nodo y avanza únicamente cuando todos quedaron completos. Dirección y agencia se omiten automáticamente cuando no corresponden. Los diagramas con un campo por nodo conservan exactamente su comportamiento.

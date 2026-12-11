@@ -206,6 +206,7 @@ export function TemplateManager({
                 <th className="px-4 py-3 font-semibold">Tipo</th>
                 <th className="px-4 py-3 font-semibold">Adjunto</th>
                 <th className="px-4 py-3 font-semibold">Estado</th>
+                <th className="px-4 py-3 font-semibold">Uso en flujos</th>
                 <th className="px-5 py-3 text-right font-semibold">Acciones</th>
               </tr>
             </thead>
@@ -227,6 +228,32 @@ export function TemplateManager({
                       <span className={`rounded-full px-2 py-0.5 text-xs ${template.isActive ? "bg-emerald-50 text-emerald-700" : "bg-surface-soft text-muted"}`}>
                         {template.isActive ? "Activa" : "Inactiva"}
                       </span>
+                    </td>
+                    <td className="px-4 py-3">
+                      {template.usedInFlows.length ? (
+                        <div className="max-w-56">
+                          <span
+                            className="inline-flex rounded-full bg-violet-50 px-2 py-0.5 text-xs font-medium text-violet-700"
+                            title={template.usedInFlows.map((usage) => usage.flowName).join(", ")}
+                          >
+                            {template.usedInFlows.length} {template.usedInFlows.length === 1 ? "flujo" : "flujos"}
+                          </span>
+                          <div className="mt-1 space-y-0.5">
+                            {template.usedInFlows.slice(0, 2).map((usage) => (
+                              <p key={usage.flowId} className="truncate text-[11px] text-muted" title={usage.flowName}>
+                                {usage.flowName} · {usage.published && usage.draft
+                                  ? "Publicado y borrador"
+                                  : usage.published ? "Publicado" : "Borrador"}
+                              </p>
+                            ))}
+                            {template.usedInFlows.length > 2 ? (
+                              <p className="text-[11px] text-muted">+{template.usedInFlows.length - 2} más</p>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="rounded-full bg-surface-soft px-2 py-0.5 text-xs text-muted">Sin uso</span>
+                      )}
                     </td>
                     <td className="px-5 py-3 text-right">
                       <div className="inline-flex items-center gap-1">
@@ -399,6 +426,12 @@ export function TemplateManager({
               {error ? (
                 <div role="alert" className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
                   {error}
+                </div>
+              ) : null}
+              {deleteTarget.usedInFlows.length ? (
+                <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                  Esta plantilla se utiliza en {deleteTarget.usedInFlows.length} {deleteTarget.usedInFlows.length === 1 ? "flujo" : "flujos"}:
+                  <span className="ml-1 font-medium">{deleteTarget.usedInFlows.map((usage) => usage.flowName).join(", ")}</span>.
                 </div>
               ) : null}
             </div>

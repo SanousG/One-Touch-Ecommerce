@@ -123,7 +123,13 @@ export async function interpretFlowDecision(input: {
 export type CheckoutExtraction = {
   quantity: number | null;
   customerName: string | null;
+  customerFirstName: string | null;
+  customerLastName: string | null;
   deliveryAddress: string | null;
+  deliveryDistrict: string | null;
+  deliveryReference: string | null;
+  deliveryLatitude: number | null;
+  deliveryLongitude: number | null;
   deliveryZone: "LIMA" | "PROVINCE" | "PICKUP" | null;
   shippingAgency: string | null;
   paymentMethod: string | null;
@@ -156,7 +162,8 @@ export async function extractCheckoutData(input: {
         `shippingAgency debe ser exactamente una agencia candidata o null. Agencias: ${input.agencies.join(", ") || "(ninguna)"}.`,
         `paymentMethod debe ser exactamente un método candidato o null. Métodos: ${["Contraentrega", ...input.paymentMethods].join(", ")}.`,
         "quantity debe ser un entero entre 1 y 999.",
-        "No inventes datos. Responde exclusivamente JSON válido con quantity, customerName, deliveryAddress, deliveryZone, shippingAgency y paymentMethod.",
+        "customerName es el nombre completo; customerFirstName y customerLastName son sus partes cuando el cliente las proporciona por separado.",
+        "No inventes datos. Responde exclusivamente JSON válido con quantity, customerName, customerFirstName, customerLastName, deliveryAddress, deliveryDistrict, deliveryReference, deliveryLatitude, deliveryLongitude, deliveryZone, shippingAgency y paymentMethod.",
       ].join("\n"),
       input: `Valores actuales:\n${JSON.stringify(input.current)}\n\nMensaje:\n${input.message.slice(0, 4000)}`,
       max_output_tokens: 180,
@@ -181,9 +188,27 @@ export async function extractCheckoutData(input: {
     customerName: typeof parsed?.customerName === "string" && parsed.customerName.trim()
       ? parsed.customerName.trim().slice(0, 120)
       : input.current.customerName,
+    customerFirstName: typeof parsed?.customerFirstName === "string" && parsed.customerFirstName.trim()
+      ? parsed.customerFirstName.trim().slice(0, 80)
+      : input.current.customerFirstName,
+    customerLastName: typeof parsed?.customerLastName === "string" && parsed.customerLastName.trim()
+      ? parsed.customerLastName.trim().slice(0, 80)
+      : input.current.customerLastName,
     deliveryAddress: typeof parsed?.deliveryAddress === "string" && parsed.deliveryAddress.trim()
       ? parsed.deliveryAddress.trim().slice(0, 300)
       : input.current.deliveryAddress,
+    deliveryDistrict: typeof parsed?.deliveryDistrict === "string" && parsed.deliveryDistrict.trim()
+      ? parsed.deliveryDistrict.trim().slice(0, 100)
+      : input.current.deliveryDistrict,
+    deliveryReference: typeof parsed?.deliveryReference === "string" && parsed.deliveryReference.trim()
+      ? parsed.deliveryReference.trim().slice(0, 300)
+      : input.current.deliveryReference,
+    deliveryLatitude: typeof parsed?.deliveryLatitude === "number" && parsed.deliveryLatitude >= -90 && parsed.deliveryLatitude <= 90
+      ? parsed.deliveryLatitude
+      : input.current.deliveryLatitude,
+    deliveryLongitude: typeof parsed?.deliveryLongitude === "number" && parsed.deliveryLongitude >= -180 && parsed.deliveryLongitude <= 180
+      ? parsed.deliveryLongitude
+      : input.current.deliveryLongitude,
     deliveryZone: zone === "LIMA" || zone === "PROVINCE" || zone === "PICKUP"
       ? zone
       : input.current.deliveryZone,

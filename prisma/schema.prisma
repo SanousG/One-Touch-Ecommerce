@@ -50,6 +50,7 @@ enum PaymentStatus {
   PENDING
   ADVANCE_PENDING
   VOUCHER_RECEIVED
+  VOUCHER_PREVALIDATED
   ADVANCE_VERIFIED
   PAID
 }
@@ -82,6 +83,7 @@ enum MovementReason {
 }
 
 enum ReservationStatus {
+  PROVISIONAL
   ACTIVE
   RELEASED
   CONSUMED
@@ -90,6 +92,9 @@ enum ReservationStatus {
 enum OrderEventType {
   CREATED
   VOUCHER_RECEIVED
+  VOUCHER_PREVALIDATED
+  VOUCHER_REJECTED
+  RESERVATION_EXPIRED
   ADVANCE_VERIFIED
   PAYMENT_RECORDED
   PREPARATION_STARTED
@@ -180,15 +185,15 @@ enum ConversationEventType {
 }
 
 model User {
-  id             String              @id @default(cuid())
+  id             String             @id @default(cuid())
   name           String
-  email          String              @unique
-  emailVerified  Boolean             @default(false)
+  email          String             @unique
+  emailVerified  Boolean            @default(false)
   image          String?
   // Negocio activo. Se valida siempre contra TenantMembership en la capa de datos.
   activeTenantId String?
-  createdAt      DateTime            @default(now())
-  updatedAt      DateTime            @updatedAt
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
   sessions       Session[]
   accounts       Account[]
   memberships    TenantMembership[]
@@ -248,52 +253,54 @@ model Verification {
 }
 
 model Tenant {
-  id          String              @id @default(cuid())
-  name        String
-  slug        String              @unique
+  id                  String                  @id @default(cuid())
+  name                String
+  slug                String                  @unique
   // Número E.164 del canal de WhatsApp de este negocio. Solo lo edita OWNER.
-  whatsappPhone String?
-  createdAt   DateTime            @default(now())
-  updatedAt   DateTime            @updatedAt
-  memberships TenantMembership[]
-  categories  Category[]
-  products    Product[]
-  variants    ProductVariant[]
-  images      ProductImage[]
-  landings    Landing[]
-  landingVersions LandingVersion[]
-  flows       SalesFlow[]
-  flowVersions SalesFlowVersion[]
-  templates   MessageTemplate[]
-  templateTypes TemplateType[]
-  templateMedia TemplateMedia[]
-  orders      Order[]
-  orderItems  OrderItem[]
-  reservations StockReservation[]
-  movements   InventoryMovement[]
-  vouchers    PaymentVoucher[]
-  orderEvents OrderEvent[]
+  whatsappPhone       String?
+  createdAt           DateTime                @default(now())
+  updatedAt           DateTime                @updatedAt
+  memberships         TenantMembership[]
+  categories          Category[]
+  products            Product[]
+  variants            ProductVariant[]
+  images              ProductImage[]
+  landings            Landing[]
+  landingVersions     LandingVersion[]
+  flows               SalesFlow[]
+  flowVersions        SalesFlowVersion[]
+  templates           MessageTemplate[]
+  templateTypes       TemplateType[]
+  templateMedia       TemplateMedia[]
+  orders              Order[]
+  orderItems          OrderItem[]
+  reservations        StockReservation[]
+  movements           InventoryMovement[]
+  vouchers            PaymentVoucher[]
+  orderEvents         OrderEvent[]
   whatsappConnections WhatsAppConnection[]
-  whatsappContacts     WhatsAppContact[]
-  conversations        Conversation[]
-  messages             ConversationMessage[]
-  conversationEvents   ConversationEvent[]
-  webhookEvents        WebhookEvent[]
-  outboundMessages     OutboundMessage[]
-  checkoutSettings     TenantCheckoutSettings?
-  shippingAgencies     ShippingAgency[]
-  paymentMethods       TenantPaymentMethod[]
+  whatsappContacts    WhatsAppContact[]
+  conversations       Conversation[]
+  messages            ConversationMessage[]
+  conversationEvents  ConversationEvent[]
+  webhookEvents       WebhookEvent[]
+  outboundMessages    OutboundMessage[]
+  checkoutSettings    TenantCheckoutSettings?
+  shippingAgencies    ShippingAgency[]
+  paymentMethods      TenantPaymentMethod[]
 
   @@map("tenants")
 }
 
 model TenantCheckoutSettings {
-  tenantId        String   @id
-  codAdvanceType  String   @default("FIXED")
-  codAdvanceValue Decimal  @default(20) @db.Decimal(12, 2)
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-  tenant          Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId                      String   @id
+  codPolicy                     String   @default("REQUIRED")
+  codAdvanceType                String   @default("FIXED")
+  codAdvanceValue               Decimal  @default(20) @db.Decimal(12, 2)
+  provisionalReservationMinutes Int      @default(30)
+  createdAt                     DateTime @default(now())
+  updatedAt                     DateTime @updatedAt
+  tenant                        Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@map("tenant_checkout_settings")
 }
@@ -360,18 +367,18 @@ model Category {
 }
 
 model Product {
-  id           String          @id @default(cuid())
+  id           String           @id @default(cuid())
   tenantId     String
   categoryId   String?
   name         String
   slug         String
   description  String?
-  status       ProductStatus   @default(DRAFT)
-  storeVisible Boolean         @default(false)
-  createdAt    DateTime        @default(now())
-  updatedAt    DateTime        @updatedAt
-  tenant       Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  category     Category?       @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  status       ProductStatus    @default(DRAFT)
+  storeVisible Boolean          @default(false)
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+  tenant       Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  category     Category?        @relation(fields: [categoryId], references: [id], onDelete: SetNull)
   variants     ProductVariant[]
   images       ProductImage[]
   landings     Landing[]
@@ -384,20 +391,20 @@ model Product {
 }
 
 model ProductVariant {
-  id            String    @id @default(cuid())
+  id            String              @id @default(cuid())
   tenantId      String
   productId     String
   sku           String
   name          String
-  price         Decimal   @db.Decimal(12, 2)
-  isActive      Boolean   @default(true)
-  isDefault     Boolean   @default(false)
-  stockPhysical Int       @default(0)
-  stockReserved Int       @default(0)
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
-  tenant        Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  product       Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  price         Decimal             @db.Decimal(12, 2)
+  isActive      Boolean             @default(true)
+  isDefault     Boolean             @default(false)
+  stockPhysical Int                 @default(0)
+  stockReserved Int                 @default(0)
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+  tenant        Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  product       Product             @relation(fields: [productId], references: [id], onDelete: Cascade)
   movements     InventoryMovement[]
   reservations  StockReservation[]
   orderItems    OrderItem[]
@@ -408,19 +415,19 @@ model ProductVariant {
 }
 
 model ProductImage {
-  id         String   @id @default(cuid())
-  tenantId   String
-  productId  String
-  storageKey String   @unique
-  fileName   String
-  mimeType   String
-  sizeBytes  Int
-  position   Int      @default(0)
-  isCover    Boolean  @default(false)
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
-  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  id              String            @id @default(cuid())
+  tenantId        String
+  productId       String
+  storageKey      String            @unique
+  fileName        String
+  mimeType        String
+  sizeBytes       Int
+  position        Int               @default(0)
+  isCover         Boolean           @default(false)
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+  tenant          Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  product         Product           @relation(fields: [productId], references: [id], onDelete: Cascade)
   landingVersions LandingVersion[]
   templates       MessageTemplate[]
 
@@ -457,7 +464,7 @@ model Landing {
 
 /// Snapshot inmutable de contenido. `revision` permite concurrencia optimista.
 model LandingVersion {
-  id          String   @id @default(cuid())
+  id          String        @id @default(cuid())
   tenantId    String
   landingId   String
   version     Int
@@ -466,10 +473,10 @@ model LandingVersion {
   heroImageId String?
   benefits    Json
   faqs        Json
-  design      Json     @default("{}")
-  revision    Int      @default(1)
+  design      Json          @default("{}")
+  revision    Int           @default(1)
   createdById String
-  createdAt   DateTime @default(now())
+  createdAt   DateTime      @default(now())
   tenant      Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   landing     Landing       @relation("LandingVersions", fields: [landingId], references: [id], onDelete: Cascade)
   heroImage   ProductImage? @relation(fields: [heroImageId], references: [id], onDelete: Restrict)
@@ -484,15 +491,15 @@ model LandingVersion {
 /// Tipo de plantilla configurable por negocio. Los tipos predeterminados se
 /// crean por tenant; los personalizados los gestiona el usuario en Configuración.
 model TemplateType {
-  id          String    @id @default(cuid())
+  id          String   @id @default(cuid())
   tenantId    String
   name        String
   slug        String
   description String?
-  isSystem    Boolean   @default(false)
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
-  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  isSystem    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@unique([tenantId, slug])
   @@index([tenantId])
@@ -501,14 +508,14 @@ model TemplateType {
 
 /// Archivo propio de una plantilla (foto o video), almacenado en Drive.
 model TemplateMedia {
-  id         String   @id @default(cuid())
+  id         String            @id @default(cuid())
   tenantId   String
-  storageKey String   @unique
+  storageKey String            @unique
   fileName   String
   mimeType   String
   sizeBytes  Int
-  createdAt  DateTime @default(now())
-  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdAt  DateTime          @default(now())
+  tenant     Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   templates  MessageTemplate[]
 
   @@index([tenantId])
@@ -518,7 +525,7 @@ model TemplateMedia {
 /// Plantilla reutilizable de mensaje. El contenido es texto plano; las variables
 /// dinámicas se resolverán en el futuro motor de ejecución.
 model MessageTemplate {
-  id        String       @id @default(cuid())
+  id        String         @id @default(cuid())
   tenantId  String
   name      String
   /// Slug del tipo en template_types. Se guarda como texto para admitir tipos creados por el negocio.
@@ -526,11 +533,11 @@ model MessageTemplate {
   content   String
   imageId   String?
   mediaId   String?
-  isActive  Boolean      @default(true)
-  createdAt DateTime     @default(now())
-  updatedAt DateTime     @updatedAt
-  tenant    Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  image     ProductImage? @relation(fields: [imageId], references: [id], onDelete: Restrict)
+  isActive  Boolean        @default(true)
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+  tenant    Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  image     ProductImage?  @relation(fields: [imageId], references: [id], onDelete: Restrict)
   media     TemplateMedia? @relation(fields: [mediaId], references: [id], onDelete: SetNull)
 
   @@index([tenantId, type])
@@ -568,19 +575,19 @@ model SalesFlow {
 /// Snapshot inmutable de un diagrama. Incluye las plantillas y versiones de
 /// flujos globales utilizadas para que publicar nunca dependa de cambios futuros.
 model SalesFlowVersion {
-  id          String   @id @default(cuid())
+  id          String      @id @default(cuid())
   tenantId    String
   flowId      String
   version     Int
-  revision    Int      @default(1)
+  revision    Int         @default(1)
   nodes       Json
   edges       Json
   templates   Json
   globalFlows Json
   createdById String
-  createdAt   DateTime @default(now())
-  tenant      Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  flow        SalesFlow  @relation("FlowVersions", fields: [flowId], references: [id], onDelete: Cascade)
+  createdAt   DateTime    @default(now())
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  flow        SalesFlow   @relation("FlowVersions", fields: [flowId], references: [id], onDelete: Cascade)
   draftOf     SalesFlow[] @relation("DraftFlowVersion")
   publishedOf SalesFlow[] @relation("PublishedFlowVersion")
 
@@ -600,19 +607,19 @@ model OrderNumberSequence {
 
 /// Movimiento auditável de inventario. Nunca se elimina, ni si el producto se archiva.
 model InventoryMovement {
-  id             String          @id @default(cuid())
-  tenantId       String
-  variantId      String
-  delta          Int
+  id               String         @id @default(cuid())
+  tenantId         String
+  variantId        String
+  delta            Int
   previousPhysical Int
-  newPhysical    Int
-  reason         MovementReason
-  note           String?
-  reference      String?
-  createdById    String
-  createdAt      DateTime        @default(now())
-  tenant         Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  variant        ProductVariant  @relation(fields: [variantId], references: [id], onDelete: Restrict)
+  newPhysical      Int
+  reason           MovementReason
+  note             String?
+  reference        String?
+  createdById      String
+  createdAt        DateTime       @default(now())
+  tenant           Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  variant          ProductVariant @relation(fields: [variantId], references: [id], onDelete: Restrict)
 
   @@index([tenantId, variantId, createdAt])
   @@map("inventory_movements")
@@ -625,9 +632,15 @@ model Order {
   orderNumber       Int
   origin            OrderOrigin        @default(MANUAL)
   customerName      String
+  customerFirstName String?
+  customerLastName  String?
   customerPhone     String
   deliveryMode      DeliveryMode
   deliveryAddress   String?
+  deliveryDistrict  String?
+  deliveryReference String?
+  deliveryLatitude  Decimal?           @db.Decimal(10, 7)
+  deliveryLongitude Decimal?           @db.Decimal(10, 7)
   shippingCost      Decimal            @default(0) @db.Decimal(12, 2)
   shippingKnown     Boolean            @default(true)
   paymentMethod     PaymentMethod
@@ -684,45 +697,56 @@ model OrderItem {
 
 /// Reserva de stock. Una fila por variante y pedido (se acumula en `quantity`).
 model StockReservation {
-  id          String             @id @default(cuid())
-  tenantId    String
-  orderId     String
-  variantId   String
-  quantity    Int
-  status      ReservationStatus  @default(ACTIVE)
-  createdAt   DateTime           @default(now())
-  releasedAt  DateTime?
-  consumedAt  DateTime?
-  tenant      Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  order       Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  variant     ProductVariant     @relation(fields: [variantId], references: [id], onDelete: Restrict)
+  id         String            @id @default(cuid())
+  tenantId   String
+  orderId    String
+  variantId  String
+  quantity   Int
+  status     ReservationStatus @default(ACTIVE)
+  createdAt  DateTime          @default(now())
+  releasedAt DateTime?
+  consumedAt DateTime?
+  expiresAt  DateTime?
+  tenant     Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  order      Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variant    ProductVariant    @relation(fields: [variantId], references: [id], onDelete: Restrict)
 
   @@unique([orderId, variantId])
   @@index([tenantId, status])
+  @@index([tenantId, status, expiresAt])
   @@map("stock_reservations")
 }
 
 /// Comprobante privado de adelanto. Nunca se expone públicamente.
 model PaymentVoucher {
-  id          String   @id @default(cuid())
-  tenantId    String
-  orderId     String
-  storageKey  String   @unique
-  fileName    String
-  mimeType    String
-  sizeBytes   Int
-  amountReported Decimal @db.Decimal(12, 2)
-  reference   String?
-  verified    Boolean  @default(false)
-  verifiedAmount Decimal? @db.Decimal(12, 2)
-  verifiedById String?
-  verifiedAt  DateTime?
-  createdById String
-  createdAt   DateTime @default(now())
-  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  id                   String    @id @default(cuid())
+  tenantId             String
+  orderId              String
+  storageKey           String    @unique
+  fileName             String
+  mimeType             String
+  sizeBytes            Int
+  contentHash          String?
+  amountReported       Decimal   @db.Decimal(12, 2)
+  reference            String?
+  verified             Boolean   @default(false)
+  verifiedAmount       Decimal?  @db.Decimal(12, 2)
+  verifiedById         String?
+  verifiedAt           DateTime?
+  autoReviewPassed     Boolean?
+  autoReviewConfidence Decimal?  @db.Decimal(5, 4)
+  autoReviewNotes      String?
+  autoReviewedAt       DateTime?
+  rejectedAt           DateTime?
+  rejectedById         String?
+  rejectionReason      String?
+  createdById          String
+  createdAt            DateTime  @default(now())
+  tenant               Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  order                Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, orderId])
+  @@index([tenantId, contentHash])
   @@map("payment_vouchers")
 }
 
@@ -745,25 +769,25 @@ model OrderEvent {
 
 /// Conexión de WhatsApp por negocio. Las credenciales se guardan cifradas.
 model WhatsAppConnection {
-  id                 String                    @id @default(cuid())
+  id                 String                   @id @default(cuid())
   tenantId           String
   provider           WhatsAppProviderKind
   name               String
   expectedPhone      String?
   verifiedPhone      String?
-  externalSessionId  String?                   @unique
-  status             WhatsAppConnectionStatus  @default(NOT_CONFIGURED)
+  externalSessionId  String?                  @unique
+  status             WhatsAppConnectionStatus @default(NOT_CONFIGURED)
   providerStatus     String?
-  isPrimary          Boolean                   @default(false)
+  isPrimary          Boolean                  @default(false)
   credentials        String
-  credentialsVersion Int                       @default(1)
-  webhookId          String                    @unique
+  credentialsVersion Int                      @default(1)
+  webhookId          String                   @unique
   webhookSecretHash  String?
   lastCheckedAt      DateTime?
   lastError          String?
-  createdAt          DateTime                  @default(now())
-  updatedAt          DateTime                  @updatedAt
-  tenant             Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+  tenant             Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   contacts           WhatsAppContact[]
   conversations      Conversation[]
   messages           ConversationMessage[]
@@ -777,7 +801,7 @@ model WhatsAppConnection {
 
 /// Contacto identificado dentro de una conexión. Conserva PN y LID sin convertirlos.
 model WhatsAppContact {
-  id             String                 @id @default(cuid())
+  id             String             @id @default(cuid())
   tenantId       String
   connectionId   String
   externalId     String
@@ -785,10 +809,10 @@ model WhatsAppContact {
   lid            String?
   addressingMode String?
   displayName    String?
-  createdAt      DateTime               @default(now())
-  updatedAt      DateTime               @updatedAt
-  tenant         Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  connection     WhatsAppConnection     @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  tenant         Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  connection     WhatsAppConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
   conversations  Conversation[]
 
   @@unique([connectionId, externalId])
@@ -797,26 +821,26 @@ model WhatsAppContact {
 }
 
 model Conversation {
-  id              String                 @id @default(cuid())
-  tenantId        String
-  connectionId    String
-  contactId       String
-  status          ConversationStatus     @default(PENDING)
-  mode            ConversationMode       @default(HUMAN)
-  assignedToId    String?
-  lastMessageAt   DateTime               @default(now())
-  lastMessage     String?
-  unreadCount     Int                    @default(0)
-  context         Json                   @default("{}")
-  createdAt       DateTime               @default(now())
-  updatedAt       DateTime               @updatedAt
-  tenant          Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  connection      WhatsAppConnection     @relation(fields: [connectionId], references: [id], onDelete: Cascade)
-  contact         WhatsAppContact        @relation(fields: [contactId], references: [id], onDelete: Cascade)
-  messages        ConversationMessage[]
-  events          ConversationEvent[]
-  outbound        OutboundMessage[]
-  orders          Order[]
+  id            String                @id @default(cuid())
+  tenantId      String
+  connectionId  String
+  contactId     String
+  status        ConversationStatus    @default(PENDING)
+  mode          ConversationMode      @default(HUMAN)
+  assignedToId  String?
+  lastMessageAt DateTime              @default(now())
+  lastMessage   String?
+  unreadCount   Int                   @default(0)
+  context       Json                  @default("{}")
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+  tenant        Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  connection    WhatsAppConnection    @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  contact       WhatsAppContact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  messages      ConversationMessage[]
+  events        ConversationEvent[]
+  outbound      OutboundMessage[]
+  orders        Order[]
 
   @@unique([connectionId, contactId])
   @@index([tenantId, status, lastMessageAt])
@@ -824,24 +848,24 @@ model Conversation {
 }
 
 model ConversationMessage {
-  id              String                 @id @default(cuid())
-  tenantId        String
-  connectionId    String
-  conversationId  String
-  externalId      String?
-  direction       MessageDirection
-  kind            MessageKind            @default(TEXT)
-  authorName      String?
-  content         String?
-  media           Json                   @default("{}")
-  status          MessageStatus          @default(PENDING)
-  providerStatus  String?
-  eventAt         DateTime?
-  createdAt       DateTime               @default(now())
-  tenant          Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  connection      WhatsAppConnection     @relation(fields: [connectionId], references: [id], onDelete: Cascade)
-  conversation    Conversation           @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  outbound        OutboundMessage?
+  id             String             @id @default(cuid())
+  tenantId       String
+  connectionId   String
+  conversationId String
+  externalId     String?
+  direction      MessageDirection
+  kind           MessageKind        @default(TEXT)
+  authorName     String?
+  content        String?
+  media          Json               @default("{}")
+  status         MessageStatus      @default(PENDING)
+  providerStatus String?
+  eventAt        DateTime?
+  createdAt      DateTime           @default(now())
+  tenant         Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  connection     WhatsAppConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  conversation   Conversation       @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  outbound       OutboundMessage?
 
   @@unique([connectionId, externalId])
   @@index([tenantId, conversationId, createdAt])
@@ -849,15 +873,15 @@ model ConversationMessage {
 }
 
 model ConversationEvent {
-  id             String                 @id @default(cuid())
+  id             String                @id @default(cuid())
   tenantId       String
   conversationId String
   type           ConversationEventType
   description    String
   actorId        String?
-  createdAt      DateTime               @default(now())
-  tenant         Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  conversation   Conversation           @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime              @default(now())
+  tenant         Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation   Conversation          @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, conversationId, createdAt])
   @@map("conversation_events")
@@ -866,19 +890,19 @@ model ConversationEvent {
 /// Evento durable recibido del proveedor. Nunca se guarda el payload crudo
 /// completo porque puede contener sessionId/API keys.
 model WebhookEvent {
-  id             String               @id @default(cuid())
-  tenantId       String?
-  connectionId   String?
-  provider       WhatsAppProviderKind
-  event          String
-  dedupeKey      String               @unique
-  payload        Json
-  status         WebhookEventStatus   @default(RECEIVED)
-  error          String?
-  createdAt      DateTime             @default(now())
-  processedAt    DateTime?
-  tenant         Tenant?              @relation(fields: [tenantId], references: [id], onDelete: SetNull)
-  connection     WhatsAppConnection?  @relation(fields: [connectionId], references: [id], onDelete: SetNull)
+  id           String               @id @default(cuid())
+  tenantId     String?
+  connectionId String?
+  provider     WhatsAppProviderKind
+  event        String
+  dedupeKey    String               @unique
+  payload      Json
+  status       WebhookEventStatus   @default(RECEIVED)
+  error        String?
+  createdAt    DateTime             @default(now())
+  processedAt  DateTime?
+  tenant       Tenant?              @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+  connection   WhatsAppConnection?  @relation(fields: [connectionId], references: [id], onDelete: SetNull)
 
   @@index([tenantId, createdAt])
   @@map("webhook_events")
@@ -886,26 +910,26 @@ model WebhookEvent {
 
 /// Cola persistente de mensajes salientes; el worker la procesa con concurrencia limitada.
 model OutboundMessage {
-  id                   String               @id @default(cuid())
-  tenantId             String
-  connectionId         String
-  conversationId       String
+  id                    String              @id @default(cuid())
+  tenantId              String
+  connectionId          String
+  conversationId        String
   conversationMessageId String              @unique
-  to                   String
-  text                 String
-  kind                 MessageKind          @default(TEXT)
-  mediaUrl             String?
-  status               OutboundStatus       @default(PENDING)
-  attempts             Int                  @default(0)
-  lastError            String?
-  providerMessageId    String?
-  nextAttemptAt        DateTime             @default(now())
-  createdAt            DateTime             @default(now())
-  updatedAt            DateTime             @updatedAt
-  tenant               Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  connection           WhatsAppConnection   @relation(fields: [connectionId], references: [id], onDelete: Cascade)
-  conversation         Conversation         @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  message              ConversationMessage  @relation(fields: [conversationMessageId], references: [id], onDelete: Cascade)
+  to                    String
+  text                  String
+  kind                  MessageKind         @default(TEXT)
+  mediaUrl              String?
+  status                OutboundStatus      @default(PENDING)
+  attempts              Int                 @default(0)
+  lastError             String?
+  providerMessageId     String?
+  nextAttemptAt         DateTime            @default(now())
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+  tenant                Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  connection            WhatsAppConnection  @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  conversation          Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message               ConversationMessage @relation(fields: [conversationMessageId], references: [id], onDelete: Cascade)
 
   @@unique([connectionId, providerMessageId])
   @@index([status, nextAttemptAt])

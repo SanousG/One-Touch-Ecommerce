@@ -8,6 +8,7 @@ const PAYMENT_LABELS: Record<string, string> = {
   PENDING: "Pendiente de cobro",
   ADVANCE_PENDING: "Adelanto pendiente",
   VOUCHER_RECEIVED: "Comprobante por verificar",
+  VOUCHER_PREVALIDATED: "Prevalidado; confirmar en banca",
   ADVANCE_VERIFIED: "Adelanto verificado",
   PAID: "Pagado",
 };
