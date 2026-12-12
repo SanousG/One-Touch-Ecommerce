@@ -7,7 +7,7 @@ import { getApiCatalogContext, requireCatalogContext } from "../catalog/service"
 import type { CatalogActor } from "../catalog/service";
 import { decryptSecret, encryptSecret } from "./crypto";
 import { metaTransaction, verifyMetaDatabase } from "./meta/database";
-import { metaProfile, type MetaProfile } from "./meta/profile";
+import { metaIdPattern, metaProfile, metaRegistrationProfile, syntheticMetaIds } from "./meta/profile";
 import { toQrImage } from "./qr-image";
 import { getProvider, listProviders, metaProviderLabel, requireProvider } from "./registry";
 import { updateWasenderSessionWebhook } from "./providers/wasender/sessions";
@@ -80,48 +80,45 @@ export async function getApiWhatsAppActor(request: Request): Promise<CatalogActo
   return getApiCatalogContext(request);
 }
 
-export function providerCatalog() {
-  return listProviders();
+export function providerCatalog(actor: CatalogActor) {
+  return listProviders(actor.tenantId);
 }
 
-function metaRegistration(actor: CatalogActor, input: Record<string, unknown>, profile: MetaProfile) {
+function metaRegistration(actor: CatalogActor, input: Record<string, unknown>) {
+  if (input.provider !== "META" || process.env.META_REGISTRATION_ENABLED !== "true") {
+    throw new WhatsAppError("Registro Meta no habilitado", 409);
+  }
+  const profile = metaRegistrationProfile(actor.tenantId);
+  if (!profile) throw new WhatsAppError("Asignación Meta no autorizada", 403);
+
   const wabaId = clean(input.wabaId, "WABA ID", 32, true);
   const phoneNumberId = clean(input.phoneNumberId, "Phone Number ID", 32, true);
-  if (profile.kind === "local") {
-    if (!/^900\d{1,29}$/.test(wabaId) || !/^920\d{1,29}$/.test(phoneNumberId)) {
-      throw new WhatsAppError("Use IDs sintéticos: WABA 900… y Phone Number ID 920…");
-    }
-    return { wabaId, phoneNumberId, credentialRef: "synthetic" };
+  if (!metaIdPattern.test(wabaId) || !metaIdPattern.test(phoneNumberId)) {
+    throw new WhatsAppError("WABA ID y Phone Number ID deben contener solo dígitos");
+  }
+  if (profile.synthetic && !syntheticMetaIds(wabaId, phoneNumberId)) {
+    throw new WhatsAppError("Use IDs sintéticos: WABA 900… y Phone Number ID 920…");
   }
   const binding = profile.binding;
-  const credentialRef = profile.synthetic ? "synthetic" : process.env.META_M42_CREDENTIAL_REF;
-  if (!binding || binding.tenantId !== actor.tenantId || actor.role !== "OWNER" ||
-      binding.wabaId !== wabaId || binding.phoneNumberId !== phoneNumberId ||
-      !credentialRef || !/^[\w-]{1,80}$/.test(credentialRef)) {
+  if (binding && (binding.wabaId !== wabaId || binding.phoneNumberId !== phoneNumberId)) {
     throw new WhatsAppError("Asignación Meta no autorizada", 403);
   }
-  return { id: binding.connectionId, wabaId, phoneNumberId, credentialRef };
+  return { id: binding?.connectionId, wabaId, phoneNumberId, synthetic: profile.synthetic };
 }
 
 export async function createMetaConnection(actor: CatalogActor, input: Record<string, unknown>): Promise<ConnectionDTO> {
   assertConnectionAdmin(actor.role);
-  const profile = metaProfile();
-  if (input.provider !== "META" || !profile) throw new WhatsAppError("Registro Meta no habilitado", 409);
-  const { id, wabaId, phoneNumberId, credentialRef } = metaRegistration(actor, input, profile);
+  const { id, wabaId, phoneNumberId, synthetic } = metaRegistration(actor, input);
   const name = clean(input.name, "Nombre de conexión", 80, true);
   const webhookId = randomBytes(24).toString("hex");
   try {
-    return toDTO(await metaTransaction(async tx => {
-      await verifyMetaDatabase(tx, profile);
-      return tx.whatsAppConnection.create({
-        data: {
-          ...(id ? { id } : {}), tenantId: actor.tenantId, provider: "META", name, webhookId,
-          credentials: encryptSecret("{}"), status: "CONNECTED",
-          providerStatus: profile.synthetic ? "SYNTHETIC" : "CONFIGURED",
-          isPrimary: false, metaWabaId: wabaId, metaPhoneNumberId: phoneNumberId,
-          metaAssignment: 1, metaCredentialRef: credentialRef, metaSynthetic: profile.synthetic,
-        },
-      });
+    return toDTO(await getPrisma().whatsAppConnection.create({
+      data: {
+        ...(id ? { id } : {}), tenantId: actor.tenantId, provider: "META", name, webhookId,
+        credentials: encryptSecret("{}"), status: "PENDING",
+        isPrimary: false, metaWabaId: wabaId, metaPhoneNumberId: phoneNumberId,
+        metaAssignment: 1, metaCredentialRef: synthetic ? "synthetic" : null, metaSynthetic: synthetic,
+      },
     }));
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
@@ -397,15 +394,28 @@ export async function verifyConnection(actor: CatalogActor, id: string): Promise
     if (!profile || profile.synthetic !== row.metaSynthetic || !row.metaAssignment) {
       throw new WhatsAppError("Conexión Meta no habilitada", 409);
     }
-    const registration = metaRegistration(actor, { wabaId: row.metaWabaId, phoneNumberId: row.metaPhoneNumberId }, profile);
-    if (registration.id && registration.id !== id) throw new WhatsAppError("Asignación Meta no autorizada", 403);
+    const binding = profile.binding;
+    if (profile.kind === "local"
+      ? !syntheticMetaIds(row.metaWabaId ?? "", row.metaPhoneNumberId ?? "")
+      : !binding || binding.tenantId !== actor.tenantId || binding.connectionId !== id ||
+        binding.wabaId !== row.metaWabaId || binding.phoneNumberId !== row.metaPhoneNumberId) {
+      throw new WhatsAppError("Asignación Meta no autorizada", 403);
+    }
+    // A configured assignment is not evidence that Meta verified the official number.
+    if (!profile.synthetic && !row.verifiedPhone) {
+      throw new WhatsAppError("El número oficial sigue pendiente de verificación", 409);
+    }
+    const credentialRef = profile.synthetic ? "synthetic" : process.env.META_M42_CREDENTIAL_REF;
+    if (!credentialRef || !/^[\w-]{1,80}$/.test(credentialRef)) {
+      throw new WhatsAppError("Asignación Meta no autorizada", 403);
+    }
     return toDTO(await metaTransaction(async tx => {
       await verifyMetaDatabase(tx, profile);
       return tx.whatsAppConnection.update({
         where: { id, tenantId: actor.tenantId, metaAssignment: row.metaAssignment },
         data: {
           status: "CONNECTED", providerStatus: profile.synthetic ? "SYNTHETIC" : "CONFIGURED",
-          metaCredentialRef: registration.credentialRef, metaAssignment: { increment: 1 },
+          metaCredentialRef: credentialRef, metaAssignment: { increment: 1 },
           lastCheckedAt: new Date(), lastError: null,
         },
       });

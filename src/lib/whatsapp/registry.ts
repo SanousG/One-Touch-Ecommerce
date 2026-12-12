@@ -1,5 +1,5 @@
 import type { Provider } from "./types";
-import { metaProfile } from "./meta/profile";
+import { metaRegistrationProfile } from "./meta/profile";
 import { wasenderProvider } from "./providers/wasender/adapter";
 
 /** El adaptador legado usa este contrato. Meta procesa HMAC y Graph en su propia cola. */
@@ -10,7 +10,7 @@ export function getProvider(kind: string): Provider | null {
   return providers.get(kind) ?? null;
 }
 
-export function listProviders(): Array<{
+export function listProviders(tenantId: string): Array<{
   kind: string;
   label: string;
   available: boolean;
@@ -26,7 +26,7 @@ export function listProviders(): Array<{
     {
       kind: "META",
       label: metaProviderLabel,
-      available: !!metaProfile(),
+      available: !!metaRegistrationProfile(tenantId),
       capabilities: { text: true, image: false, video: false, audio: false, document: false, status: true, verify: false, webhook: true },
     },
   ];

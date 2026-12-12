@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { checkSendWindow, officialGraph } from "../src/lib/whatsapp/meta/graph";
-import { metaIdentity, metaProfile, metaWamid } from "../src/lib/whatsapp/meta/profile";
+import { metaIdentity, metaProfile, metaRegistrationProfile, metaWamid } from "../src/lib/whatsapp/meta/profile";
 import { acceptsMetaWake, signedMetaWake } from "../src/lib/whatsapp/meta/queue-policy";
 
 function fixture() {
@@ -42,6 +42,20 @@ test("perfil alojado: proyecto, Preview, flags, TLS, credenciales separadas y de
     { DATABASE_URL: env.DATABASE_URL.replace("verify-full", "require") },
     { DATABASE_URL: `${env.DATABASE_URL}&sslmode=disable` },
   ]) assert.equal(metaProfile({ ...env, ...change }), null);
+});
+
+test("registro habilitado para la asignación sin abrir perfil operativo ni Graph", () => {
+  const env = {
+    ...fixture(), META_REGISTRATION_ENABLED: "true",
+    META_M42_ENABLE_INGRESS: "false", META_M42_ENABLE_PROCESSING: "false", META_M42_APPROVE_ONE_SEND: "false",
+  };
+  assert.equal(metaRegistrationProfile("tenant-a", { ...env, META_REGISTRATION_ENABLED: undefined }), null);
+  assert.equal(metaRegistrationProfile("tenant-b", env), null);
+  assert.equal(metaRegistrationProfile("tenant-a", { ...env, META_M42_TEST_CONNECTION_ID: "" }), null);
+  assert.equal(metaRegistrationProfile("tenant-a", { ...env, META_M42_TEST_PHONE_NUMBER_ID: "invalid" }), null);
+  assert(metaRegistrationProfile("tenant-a", env));
+  assert.equal(metaProfile(env), null);
+  assert.equal(officialGraph(env.META_M42_TEST_OPERATION_ID, env), null);
 });
 
 test("alojado sintético: una asignación y mismo proyecto Supabase con DSN Meta dedicada", () => {

@@ -10,7 +10,7 @@ import { getPrisma } from "../src/lib/db/prisma";
 import { defaultConfig, type FlowBlockType, type FlowDTO } from "../src/lib/flows/types";
 import { metaOptions, type MetaDraft } from "../src/lib/flows/meta-preview";
 import type { ConversationDetailDTO, ConversationDTO } from "../src/lib/whatsapp/conversations";
-import { encryptSecret } from "../src/lib/whatsapp/crypto";
+import { decryptSecret, encryptSecret } from "../src/lib/whatsapp/crypto";
 import { processOutboundBatch } from "../src/lib/whatsapp/outbox";
 import { normalize } from "../src/lib/whatsapp/meta/events";
 import { checkSendWindow, localGraph } from "../src/lib/whatsapp/meta/graph";
@@ -19,6 +19,7 @@ import { prepareMetaOutbound, readPlan, sendMetaOutbound } from "../src/lib/what
 import { isSyntheticSecret, localMetaEnabled } from "../src/lib/whatsapp/meta/profile";
 import { hmac } from "../src/lib/whatsapp/meta/security";
 import { drainMeta } from "../src/lib/whatsapp/meta/worker";
+import type { ConnectionDTO } from "../src/lib/whatsapp/service";
 
 const origin = process.env.META_M4_TEST_ORIGIN ?? "http://127.0.0.1:58544";
 const secret = process.env.META_M4_APP_SECRET;
@@ -111,12 +112,13 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
     ...process.env, BETTER_AUTH_URL: origin, NEXT_PUBLIC_APP_URL: origin,
     BETTER_AUTH_SECRET: `synthetic-${randomUUID()}`, AUTH_COOKIES_SECURE: "false",
     HOSTNAME: "127.0.0.1", PORT: new URL(origin).port,
+    META_REGISTRATION_ENABLED: "true",
     META_M42_ENABLE_PROCESSING: "true", CRON_SECRET: cronSecret,
     META_M42_TEST_WAKE_URL: `http://127.0.0.1:${wakeAddress.port}/wake`,
   };
-  async function startApp() {
+  async function startApp(overrides?: Partial<NodeJS.ProcessEnv>) {
     const child = spawn(process.execPath, [".next/standalone/server.js"], {
-      env: appEnv, stdio: ["ignore", "pipe", "pipe"],
+      env: { ...appEnv, ...overrides }, stdio: ["ignore", "pipe", "pipe"],
     });
     try {
       await new Promise<void>((resolve, reject) => {
@@ -133,6 +135,11 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
       child.kill();
       throw error;
     }
+  }
+  async function stopApp(child: Awaited<ReturnType<typeof startApp>>) {
+    const exited = once(child, "exit", { signal: AbortSignal.timeout(5000) });
+    child.kill();
+    await exited;
   }
   let app = await startApp();
   t.after(() => { app.kill(); });
@@ -166,11 +173,11 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
     } });
   }
   const [a, b, inactive] = await Promise.all([makeBinding(1), makeBinding(2), makeBinding(3, false)]);
-  async function login(tenantId: string) {
+  async function login(tenantId: string, role: "OWNER" | "OPERATOR" = "OWNER") {
     const email = `${randomUUID()}@example.invalid`;
     const password = `synthetic-${randomUUID()}`;
     const user = await db.user.create({
-      data: { email, name: "Operador sintético", activeTenantId: tenantId, memberships: { create: { tenantId, role: "OWNER" } } },
+      data: { email, name: "Operador sintético", activeTenantId: tenantId, memberships: { create: { tenantId, role } } },
     });
     users.push(user.id);
     await db.account.create({
@@ -217,6 +224,82 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
     assert.equal(response.status, 200);
     return await response.json() as { processed: number; scheduled: boolean };
   };
+
+  await t.test("Alta oficial autenticada con ingreso, procesamiento y Graph apagados", async () => {
+    const tenant = await db.tenant.create({ data: { name: "Registro Meta", slug: `registro-${suffix}` } });
+    tenants.push(tenant.id);
+    const owner = await login(tenant.id);
+    const operator = await login(tenant.id, "OPERATOR");
+    const connectionId = randomUUID();
+    const input = { provider: "META", name: "One Touch Connect", wabaId: `100${suffix}`, phoneNumberId: `101${suffix}` };
+    const create = (cookie = owner, fields = {}) =>
+      admin("whatsapp/connections", cookie, "POST", { ...input, ...fields });
+    const providers = async (cookie = owner) =>
+      result<{ kind: string; available: boolean }[]>(admin("whatsapp/providers", cookie), "providers");
+    const officialEnv = {
+      META_M4_MODE: "", META_M42_MODE: "official-test",
+      META_M42_ENABLE_INGRESS: "false", META_M42_ENABLE_PROCESSING: "false", META_M42_APPROVE_ONE_SEND: "false",
+      META_M42_TEST_TENANT_ID: tenant.id, META_M42_TEST_CONNECTION_ID: connectionId,
+      META_M42_TEST_WABA_ID: input.wabaId, META_M42_TEST_PHONE_NUMBER_ID: input.phoneNumberId,
+      META_DATABASE_URL: "unused-operational-database", META_GRAPH_TOKEN: "fixture-never-exposed",
+    };
+    await stopApp(app);
+    app = await startApp({ ...officialEnv, META_REGISTRATION_ENABLED: undefined });
+    assert.equal((await providers()).find(item => item.kind === "META")?.available, false);
+    assert.equal((await create()).status, 409);
+    await stopApp(app);
+    app = await startApp({ ...officialEnv, META_REGISTRATION_ENABLED: "true" });
+    try {
+      assert.deepEqual((await providers()).map(({ kind, available }) => [kind, available]), [["WASENDER", true], ["META", true]]);
+      assert.equal((await providers(cookieB)).find(item => item.kind === "META")?.available, false);
+      assert.equal((await create("")).status, 401);
+      assert.equal((await create(operator)).status, 403);
+      assert.equal((await create(cookieB)).status, 403);
+      assert.equal((await create(owner, { wabaId: "invalid" })).status, 400);
+      assert.equal((await create(owner, { phoneNumberId: "1".repeat(33) })).status, 400);
+      assert.equal((await create(owner, { phoneNumberId: "12345" })).status, 403);
+
+      const attempts = await Promise.all([create(), create()]);
+      assert.deepEqual(attempts.map(response => response.status).sort(), [201, 409]);
+      const created = attempts.find(response => response.status === 201)!;
+      const body = await created.text();
+      const { connection } = JSON.parse(body) as { connection: ConnectionDTO };
+      const stored = await db.whatsAppConnection.findUniqueOrThrow({ where: { id: connectionId } });
+      assert.equal(connection.id, connectionId);
+      assert.equal(connection.status, "PENDING");
+      assert.equal(connection.available, false);
+      assert.equal(connection.verifiedPhone, null);
+      assert.equal(connection.metaSynthetic, false);
+      assert.equal(stored.tenantId, tenant.id);
+      assert.equal(stored.metaAssignment, 1);
+      assert.equal(stored.metaCredentialRef, null);
+      assert.equal(decryptSecret(stored.credentials), "{}");
+      assert.doesNotMatch(body, /credentials|metaCredentialRef|fixture-never-exposed/);
+      const otherConnections = await result<ConnectionDTO[]>(admin("whatsapp/connections", cookieB), "connections");
+      assert(!otherConnections.some(item => item.id === connectionId));
+      assert.equal((await admin(`whatsapp/connections/${connectionId}/verify`, cookieB, "POST")).status, 404);
+      assert.equal((await admin(`whatsapp/connections/${connectionId}/verify`, owner, "POST")).status, 409);
+      await assert.rejects(db.whatsAppConnection.update({
+        where: { id: connectionId }, data: { status: "CONNECTED" },
+      }), /Meta assignment is pinned/);
+      await assert.rejects(db.whatsAppConnection.update({
+        where: { id: connectionId }, data: { metaAssignment: 2, metaWabaId: "12345" },
+      }), /Meta assignment is pinned/);
+      assert.equal((await fetch(url)).status, 404);
+      assert.equal((await post(envelope())).status, 404);
+      assert.equal((await reconcile()).status, 404);
+      const scope = { tenantId: tenant.id };
+      assert.equal(await db.whatsAppConnection.count({ where: scope }), 1);
+      assert.equal(await db.outboundMessage.count({ where: scope }), 0);
+      assert.equal(await db.webhookEvent.count({ where: scope }), 0);
+      assert.equal(await db.order.count({ where: scope }), 0);
+      assert.equal(await db.paymentVoucher.count({ where: scope }), 0);
+      assert.equal(await db.stockReservation.count({ where: scope }), 0);
+    } finally {
+      await stopApp(app);
+      app = await startApp();
+    }
+  });
 
   await t.test("1–5: challenge literal, token, HMAC, bytes alterados y envelope inválido", async () => {
     const query = new URLSearchParams({ "hub.mode": "subscribe", "hub.verify_token": verifyToken, "hub.challenge": "010+&  ñ" });
@@ -481,9 +564,7 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
   });
 
   await t.test("M4.2: reinicio del standalone conserva WAMID e historial; un replay no reabre la sesión", async () => {
-    const exited = once(app, "exit", { signal: AbortSignal.timeout(5000) });
-    app.kill();
-    await exited;
+    await stopApp(app);
     app = await startApp();
     const [checkout] = await db.conversationEvent.findMany({
       where: { conversationId: conversation.id, description: { startsWith: "CHECKOUT_SIMULATED" } },
@@ -598,9 +679,10 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
   await t.test("Conexiones e Inbox: alta Meta junto a Wasender, borrador real, replay y desconexión", async () => {
     const input = { provider: "META", name: "Meta desde configuración", wabaId: `900${suffix}5`, phoneNumberId: `920${suffix}5` };
     const create = (cookie = cookieA) => admin("whatsapp/connections", cookie, "POST", input);
-    const connection = await result<{ id: string; provider: string; metaSynthetic: boolean }>(create(), "connection", 201);
+    const connection = await result<ConnectionDTO>(create(), "connection", 201);
     assert.equal(connection.provider, "META");
     assert.equal(connection.metaSynthetic, true);
+    assert.equal(connection.status, "PENDING");
     assert.equal((await create(cookieB)).status, 409);
     assert.equal((await admin(`whatsapp/connections/${connection.id}/disconnect`, cookieB, "POST")).status, 404);
     const all = await result<{ provider: string }[]>(admin("whatsapp/connections"), "connections");
@@ -614,6 +696,7 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
     const [event] = normalize(envelope(packet(binding, [inbound])));
     quarantineKeys.push(`meta:quarantine:${event.dedupe_key}`);
     assert.equal((await admin(`whatsapp/connections/${connection.id}/verify`, cookieA, "POST")).status, 200);
+    assert.equal((await db.whatsAppConnection.findUniqueOrThrow({ where: { id: binding.id } })).metaAssignment, 3);
     await deliver(binding, inbound);
     await runFunction();
     const chat = (await listConversations()).find(item => item.connectionId === binding.id);

@@ -37,6 +37,32 @@ export type MetaProfile = {
 
 export const operationIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export const e164Digits = /^[1-9]\d{6,14}$/;
+export const metaIdPattern = /^\d{1,32}$/;
+
+function configuredAssignment(env: NodeJS.ProcessEnv) {
+  const {
+    META_M42_TEST_TENANT_ID: tenantId = "", META_M42_TEST_CONNECTION_ID: connectionId = "",
+    META_M42_TEST_WABA_ID: wabaId = "", META_M42_TEST_PHONE_NUMBER_ID: phoneNumberId = "",
+  } = env;
+  if (![tenantId, connectionId].every(value => /^[a-zA-Z0-9_-]{1,128}$/.test(value))) return null;
+  return { tenantId, connectionId, wabaId, phoneNumberId };
+}
+
+export function syntheticMetaIds(wabaId: string, phoneNumberId: string) {
+  return /^900\d{1,29}$/.test(wabaId) && /^920\d{1,29}$/.test(phoneNumberId);
+}
+
+/** The authenticated Ecommerce can reserve a pinned assignment while operations are off. */
+export function metaRegistrationProfile(tenantId: string, env = process.env) {
+  if (env.META_REGISTRATION_ENABLED !== "true") return null;
+  if (localMetaEnabled(env)) return { synthetic: true, binding: null };
+  const binding = configuredAssignment(env);
+  if (!binding || binding.tenantId !== tenantId) return null;
+  const synthetic = env.META_M42_MODE === "hosted-synthetic";
+  const validIds = synthetic ? syntheticMetaIds(binding.wabaId, binding.phoneNumberId)
+    : [binding.wabaId, binding.phoneNumberId].every(value => metaIdPattern.test(value));
+  return validIds ? { synthetic, binding } : null;
+}
 
 export function metaProfile(env = process.env): MetaProfile | null {
   if (localMetaEnabled(env)) return { kind: "local", synthetic: true };
@@ -67,21 +93,18 @@ export function metaProfile(env = process.env): MetaProfile | null {
         url.searchParams.getAll(key).length !== 1) ||
       (url.searchParams.get("schema") ?? "public") !== "public") return null;
   const database = { name: "postgres", role, marker: `ecommerce-meta-m42:${kind}:${env.META_M42_DB_MARKER}` };
-  const {
-    META_APP_ID: appId = "", META_M42_TEST_TENANT_ID: tenantId = "", META_M42_TEST_CONNECTION_ID: connectionId = "",
-    META_M42_TEST_WABA_ID: wabaId = "", META_M42_TEST_PHONE_NUMBER_ID: phoneNumberId = "",
-    META_M42_TEST_RECIPIENT: recipient = "",
-  } = env;
+  const assignment = configuredAssignment(env);
+  const { META_APP_ID: appId = "", META_M42_TEST_RECIPIENT: recipient = "" } = env;
   const bsuid = env.META_M42_TEST_BSUID || undefined;
-  if (![tenantId, connectionId].every(value => /^[a-zA-Z0-9_-]{1,128}$/.test(value)) ||
-      (bsuid !== undefined && !/^[a-zA-Z0-9_.:-]{1,128}$/.test(bsuid))) return null;
-  const binding = { tenantId, connectionId, wabaId, phoneNumberId, recipient, bsuid };
+  if (!assignment || (bsuid !== undefined && !/^[a-zA-Z0-9_.:-]{1,128}$/.test(bsuid))) return null;
+  const binding = { ...assignment, recipient, bsuid };
+  const { wabaId, phoneNumberId } = binding;
   if (kind === "hosted-synthetic") {
-    return /^900\d{1,29}$/.test(wabaId) && /^920\d{1,29}$/.test(phoneNumberId) && syntheticPhone(recipient) &&
+    return syntheticMetaIds(wabaId, phoneNumberId) && syntheticPhone(recipient) &&
       (bsuid === undefined || /^TEST\.[!-~]{1,122}$/.test(bsuid))
       ? { kind, synthetic: true, database, binding } : null;
   }
-  if (![appId, wabaId, phoneNumberId].every(value => /^\d{1,32}$/.test(value)) || !e164Digits.test(recipient)) return null;
+  if (![appId, wabaId, phoneNumberId].every(value => metaIdPattern.test(value)) || !e164Digits.test(recipient)) return null;
   return { kind, synthetic: false, database, binding };
 }
 

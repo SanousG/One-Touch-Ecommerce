@@ -18,6 +18,7 @@ type Settings = {
 };
 
 type ConnectionInfo = {
+  provider: string;
   status: string;
   verifiedPhone: string | null;
   expectedPhone: string | null;
@@ -119,6 +120,7 @@ function WhatsappSection({
 }) {
   const phone = connection?.verifiedPhone ?? connection?.expectedPhone ?? null;
   const connected = connection?.status === "CONNECTED";
+  const metaPending = connection?.provider === "META" && connection.status === "PENDING";
 
   return (
     <div className="space-y-4">
@@ -126,13 +128,15 @@ function WhatsappSection({
         <p className="text-[11px] font-medium uppercase tracking-wide text-muted">Número vinculado</p>
         <p className="mt-1 text-lg font-semibold">{phone ?? "Sin número registrado"}</p>
         <p className="mt-2 text-xs text-muted">
-          Este número se toma directamente de la sesión de WhatsApp conectada. Ya no se configura por separado.
+          {metaPending ? "Los identificadores de Meta se guardaron. El número oficial aún no se ha verificado."
+            : "Este número se toma directamente de la sesión de WhatsApp conectada. Ya no se configura por separado."}
         </p>
         <div className="mt-3 grid grid-cols-2 gap-3 text-xs">
           <div>
             <p className="font-medium text-muted">Estado</p>
             <p className={connected ? "text-emerald-700" : "text-amber-700"}>
-              {connection ? String(connection.status).replaceAll("_", " ").toLowerCase() : "Sin conexión"}
+              {metaPending ? "Registrada · Pendiente de verificación"
+                : connection ? String(connection.status).replaceAll("_", " ").toLowerCase() : "Sin conexión"}
             </p>
           </div>
           <div>

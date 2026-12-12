@@ -3,8 +3,8 @@ import { whatsappErrorResponse } from "@/lib/whatsapp/http";
 
 export async function GET(request: Request) {
   try {
-    await getApiWhatsAppActor(request);
-    return Response.json({ providers: providerCatalog() });
+    const actor = await getApiWhatsAppActor(request);
+    return Response.json({ providers: providerCatalog(actor) });
   } catch (error) {
     return whatsappErrorResponse(error);
   }

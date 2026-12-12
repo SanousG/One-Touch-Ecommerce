@@ -1,6 +1,6 @@
 # WhatsApp Meta en One Touch Ecommerce
 
-El candidato usa las conexiones, contactos, conversaciones, mensajes y flujos del Ecommerce. Wasender conserva su QR, callback y trabajador actuales. Configuración → WhatsApp permite a un `OWNER` registrar Meta y desconectarla o reactivarla sin borrar sus conversaciones. La bandeja permite elegir una conexión; en una conexión sintética puede simular texto o un bloque del borrador guardado. El editor admite texto, hasta tres botones, listas y nombre/idioma de una plantilla oficial sin parámetros. La plantilla solo sale si coincide con la aprobada y fijada en el servidor.
+El candidato usa las conexiones, contactos, conversaciones, mensajes y flujos del Ecommerce. Wasender conserva su QR, callback y trabajador actuales. Configuración → WhatsApp permite a un `OWNER` registrar Meta cuando el alta está habilitada para su negocio. La bandeja permite elegir una conexión; en una conexión sintética puede simular texto o un bloque del borrador guardado. El editor admite texto, hasta tres botones, listas y nombre/idioma de una plantilla oficial sin parámetros. La plantilla solo sale si coincide con la aprobada y fijada en el servidor.
 
 Meta queda apagado por defecto. `BUY_NOW` registra la transición al bloque Checkout existente y el simulador permite recorrer el bloque sin cobros, pedidos ni reservas. `MORE_INFO` pasa al bloque configurado, con una vista previa en el historial cuando el destino es texto Meta. `HUMAN_AGENT` puede pasar a atención humana. Los flujos Meta se guardan como borradores: el motor publicado de Wasender no ejecuta bloques Meta y la bandeja de una conexión oficial no abre el envío general. La primera operación oficial la realiza el operador autorizado, con un solo UUID por autorización.
 
@@ -55,6 +55,8 @@ El perfil alojado exige identidad del rol/DB, esquema `public`, TLS `verify-full
 El webhook confirma PostgreSQL antes de devolver `200`; si SQL no confirma, devuelve `503`. `after()` envía una señal firmada, con vencimiento y sin datos de negocio; SQL conserva eventos, `SKIP LOCKED`, leases, reintentos y la correlación. El conciliador recupera trabajo aunque se pierda la señal. La cola nunca despacha una llamada oficial a Graph. Un envío ambiguo se conserva como `UNCONFIRMED`: verificar `STATUS` firmado antes de cualquier nueva operación.
 
 ## 3. Variables y primera prueba oficial
+
+**Solo registro:** en Vercel Production, configurar `META_REGISTRATION_ENABLED=true` (deshabilitado por defecto) y completar la asignación con `META_M42_TEST_TENANT_ID`, `META_M42_TEST_CONNECTION_ID` (ID interno reservado para la conexión), `META_M42_TEST_WABA_ID` y `META_M42_TEST_PHONE_NUMBER_ID`. Para IDs oficiales, dejar `META_M42_MODE` vacío o usar `official-test`. El `OWNER` del negocio asignado introduce el nombre y los dos IDs de Meta en Configuración → WhatsApp → Registrar Meta. El alta usa `DATABASE_URL` y el cifrado existentes del Ecommerce. Guarda la conexión como **Registrada · Pendiente de verificación**; una asignación guardada no verifica el número ni lo marca **Conectada**. Para registrar, mantener `META_M42_ENABLE_INGRESS`, `META_M42_ENABLE_PROCESSING` y `META_M42_APPROVE_ONE_SEND` en `false`. El alta no requiere token de Graph ni la DSN de operación Meta.
 
 | Uso | Variables (sin valores privados) |
 |---|---|

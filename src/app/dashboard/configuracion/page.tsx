@@ -21,7 +21,9 @@ export default async function ConfiguracionPage() {
     connections.find(connection => connection.provider === "WASENDER") ?? connections[0] ?? null;
   const connection = primary
     ? {
-        status: primary.status,
+        status: primary.provider === "META" && primary.status === "CONNECTED" && !primary.metaSynthetic && !primary.verifiedPhone
+          ? "PENDING" as const : primary.status,
+        provider: primary.provider,
         verifiedPhone: primary.verifiedPhone,
         expectedPhone: primary.expectedPhone,
         providerLabel: primary.providerLabel,
@@ -42,7 +44,7 @@ export default async function ConfiguracionPage() {
         templateTypes={templateTypes}
         connection={connection}
         connections={connections}
-        providers={providerCatalog()}
+        providers={providerCatalog(catalogActor)}
         canEdit={settings.role === "OWNER"}
         webhookBaseConfigured={Boolean(process.env.WHATSAPP_WEBHOOK_BASE_URL)}
       />
