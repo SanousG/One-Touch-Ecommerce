@@ -1,8 +1,10 @@
 import type { Provider } from "./types";
+import { metaProfile } from "./meta/profile";
 import { wasenderProvider } from "./providers/wasender/adapter";
 
-/** Registro de proveedores. Meta queda registrado como futuro no disponible. */
+/** El adaptador legado usa este contrato. Meta procesa HMAC y Graph en su propia cola. */
 const providers = new Map<string, Provider>([[wasenderProvider.kind, wasenderProvider]]);
+export const metaProviderLabel = "Meta WhatsApp Cloud API";
 
 export function getProvider(kind: string): Provider | null {
   return providers.get(kind) ?? null;
@@ -23,9 +25,9 @@ export function listProviders(): Array<{
     },
     {
       kind: "META",
-      label: "Meta WhatsApp Cloud API",
-      available: false,
-      capabilities: { text: false, image: false, video: false, audio: false, document: false, status: false, verify: false, webhook: false },
+      label: metaProviderLabel,
+      available: !!metaProfile(),
+      capabilities: { text: true, image: false, video: false, audio: false, document: false, status: true, verify: false, webhook: true },
     },
   ];
 }

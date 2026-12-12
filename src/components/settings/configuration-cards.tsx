@@ -46,7 +46,7 @@ type IconName = "settings" | "chat" | "folder" | "tag" | "storefront";
 const SECTIONS: Array<{ id: SectionId; icon: IconName; title: string; description: string; summary: string }> = [
   { id: "business", icon: "settings", title: "Datos del negocio", description: "Nombre y dirección de la tienda.", summary: "" },
   { id: "checkout", icon: "storefront", title: "Checkout, pagos y envíos", description: "Agencias, métodos de pago y adelanto para contraentrega.", summary: "" },
-  { id: "whatsapp", icon: "chat", title: "Canal de WhatsApp", description: "Número vinculado y conexión WasenderAPI.", summary: "" },
+  { id: "whatsapp", icon: "chat", title: "Canal de WhatsApp", description: "Conexiones WasenderAPI y Meta WhatsApp Cloud API.", summary: "" },
   { id: "categories", icon: "folder", title: "Categorías del catálogo", description: "Agrupa los productos de la tienda.", summary: "" },
   { id: "templateTypes", icon: "tag", title: "Tipos de plantilla", description: "Crea tipos propios para organizar tus mensajes.", summary: "" },
   { id: "store", icon: "storefront", title: "Tienda", description: "Dominios, políticas y entregas.", summary: "Próximamente" },

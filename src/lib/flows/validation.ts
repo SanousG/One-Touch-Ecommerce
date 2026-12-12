@@ -1,3 +1,4 @@
+import { normalizeMetaDraft } from "./meta-preview";
 import {
   BLOCK_TYPES,
   CHECKOUT_FIELDS,
@@ -79,7 +80,7 @@ export function normalizeDiagram(input: unknown): FlowDiagramDTO {
           };
         })
       : [];
-    if (options.length > FLOW_LIMITS.optionsPerDecision) throw new Error("Demasiadas opciones");
+    if (options.length > (node.type === "DECISION" ? 10 : FLOW_LIMITS.optionsPerDecision)) throw new Error("Demasiadas opciones");
     if (new Set(options.map((option) => option.id)).size !== options.length) {
       throw new Error("No pueden existir opciones repetidas en una decisión");
     }
@@ -114,6 +115,8 @@ export function normalizeDiagram(input: unknown): FlowDiagramDTO {
       type: node.type as FlowBlockType,
       position: { x, y },
       config: {
+        ...(node.type === "MESSAGE" && rawConfig.metaDraft !== undefined
+          ? { metaDraft: normalizeMetaDraft(rawConfig.metaDraft) } : {}),
         label: cleanText(rawConfig.label ?? base.label, FLOW_LIMITS.text, "Etiqueta") || base.label,
         templateIds,
         question: cleanText(rawConfig.question, FLOW_LIMITS.text, "Pregunta"),
@@ -254,6 +257,10 @@ export function validateForPublish(args: {
 
   for (const node of diagram.nodes) {
     if (node.type === "MESSAGE") {
+      if (node.config.metaDraft) {
+        issues.push({ nodeId: node.id, message: "Los mensajes Meta solo admiten simulación local y no pueden publicarse" });
+        continue;
+      }
       if (node.config.templateIds.length === 0) {
         issues.push({ nodeId: node.id, message: "El bloque Mensaje necesita al menos una plantilla" });
       }
@@ -280,6 +287,9 @@ export function validateForPublish(args: {
       });
     }
     if (node.type === "DECISION") {
+      if (node.config.options.length > FLOW_LIMITS.optionsPerDecision) {
+        issues.push({ nodeId: node.id, message: "El motor publicado admite un máximo de seis opciones" });
+      }
       if (node.config.options.length === 0) {
         issues.push({ nodeId: node.id, message: "La decisión necesita opciones" });
       }

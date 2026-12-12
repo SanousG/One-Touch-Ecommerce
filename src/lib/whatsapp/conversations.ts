@@ -10,6 +10,7 @@ import { saveWhatsappImage } from "./media-storage";
 import { convertAudioToOgg } from "./audio-conversion";
 import { readStoredImage } from "../storage/product-images";
 import { sanitizePayload } from "./providers/wasender/webhook";
+import { activeMeta, metaProfile } from "./meta/profile";
 import type { NormalizedMessage } from "./types";
 
 export class InboxError extends Error {
@@ -21,9 +22,14 @@ export class InboxError extends Error {
 
 export type ConversationDTO = {
   id: string;
+  provider: "WASENDER" | "META";
+  connectionId: string;
+  connectionStatus: string;
+  metaSimulation: boolean;
   contactName: string;
   contactPhone: string | null;
   contactLid: string | null;
+  contactBsuid: string | null;
   status: string;
   mode: string;
   assignedTo: string | null;
@@ -39,7 +45,10 @@ export type MessageDTO = {
   kind: string;
   author: string | null;
   content: string | null;
-  media: { type?: string; status?: string; path?: string; mimeType?: string; fileName?: string } | null;
+  media: {
+    type?: string; status?: string; path?: string; mimeType?: string; fileName?: string;
+    meta?: { optionId?: string; replyType?: string; contextWamid?: string | null; format?: string };
+  } | null;
   status: string;
   createdAt: string;
 };
@@ -84,12 +93,21 @@ function toMessageDTO(message: {
   };
 }
 
-function toDTO(row: Prisma.ConversationGetPayload<{ include: { contact: true } }>): ConversationDTO {
+const inboxInclude = { contact: true, connection: true } as const;
+
+function toDTO(row: Prisma.ConversationGetPayload<{ include: typeof inboxInclude }>): ConversationDTO {
+  const profile = row.connection.provider === "META" ? metaProfile() : null;
   return {
     id: row.id,
+    provider: row.connection.provider,
+    connectionId: row.connectionId,
+    connectionStatus: row.connection.status,
+    metaSimulation: !!profile?.synthetic && activeMeta(row.connection, profile) &&
+      row.connection.metaCredentialRef === "synthetic" && !!row.contact.phone,
     contactName: contactLabel(row.contact),
     contactPhone: row.contact.phone,
     contactLid: row.contact.lid,
+    contactBsuid: row.contact.addressingMode === "BSUID" ? row.contact.externalId.slice("bsuid:".length) : null,
     status: row.status,
     mode: row.mode,
     assignedTo: row.assignedToId,
@@ -100,8 +118,9 @@ function toDTO(row: Prisma.ConversationGetPayload<{ include: { contact: true } }
   };
 }
 
-export async function listConversations(actor: CatalogActor, status?: string, q?: string): Promise<ConversationDTO[]> {
+export async function listConversations(actor: CatalogActor, status?: string, q?: string, connectionId?: string): Promise<ConversationDTO[]> {
   const where: Prisma.ConversationWhereInput = { tenantId: actor.tenantId };
+  if (connectionId) where.connectionId = connectionId;
   if (status && ["PENDING", "HUMAN", "RESOLVED"].includes(status)) where.status = status as never;
   if (q) {
     where.contact = {
@@ -114,7 +133,7 @@ export async function listConversations(actor: CatalogActor, status?: string, q?
   }
   const rows = await getPrisma().conversation.findMany({
     where,
-    include: { contact: true },
+    include: inboxInclude,
     orderBy: { lastMessageAt: "desc" },
     take: 100,
   });
@@ -124,7 +143,7 @@ export async function listConversations(actor: CatalogActor, status?: string, q?
 async function ownedConversation(actor: CatalogActor, id: string) {
   const row = await getPrisma().conversation.findFirst({
     where: { id, tenantId: actor.tenantId },
-    include: { contact: true },
+    include: inboxInclude,
   });
   if (!row) throw new InboxError("Conversación no encontrada", 404);
   return row;
@@ -208,7 +227,7 @@ export async function takeConversation(actor: CatalogActor, id: string): Promise
     return result;
   });
   void row;
-  return toDTO({ ...updated, contact: row.contact });
+  return toDTO({ ...updated, contact: row.contact, connection: row.connection });
 }
 
 export async function resolveConversation(actor: CatalogActor, id: string, reopen = false): Promise<ConversationDTO> {
@@ -230,7 +249,7 @@ export async function resolveConversation(actor: CatalogActor, id: string, reope
     });
     return result;
   });
-  return toDTO({ ...updated, contact: row.contact });
+  return toDTO({ ...updated, contact: row.contact, connection: row.connection });
 }
 
 export async function assignConversation(actor: CatalogActor, id: string, userId: string): Promise<ConversationDTO> {
@@ -245,12 +264,13 @@ export async function assignConversation(actor: CatalogActor, id: string, userId
     data: { assignedToId: userId, status: "HUMAN", mode: "HUMAN" },
   });
   await event(actor.tenantId, id, "ASSIGNED", `Transferida a ${userId}`, actor.userId);
-  return toDTO({ ...updated, contact: row.contact });
+  return toDTO({ ...updated, contact: row.contact, connection: row.connection });
 }
 
 export async function activateConversationBot(actor: CatalogActor, id: string): Promise<ConversationDTO> {
   assertInboxManager(actor.role);
   const row = await ownedConversation(actor, id);
+  if (row.connection.provider !== "WASENDER") throw new InboxError("La automatización de esta conexión no está habilitada", 409);
   const updated = await getPrisma().$transaction(async (tx) => {
     const result = await tx.conversation.update({
       where: { id },
@@ -271,7 +291,7 @@ export async function activateConversationBot(actor: CatalogActor, id: string): 
     });
     return result;
   });
-  return toDTO({ ...updated, contact: row.contact });
+  return toDTO({ ...updated, contact: row.contact, connection: row.connection });
 }
 
 /** Encola un mensaje saliente. El worker realiza la llamada al proveedor. */
@@ -282,12 +302,11 @@ export async function sendMessage(actor: CatalogActor, conversationId: string, t
   const conversation = await ownedConversation(actor, conversationId);
   if (conversation.status === "RESOLVED") throw new InboxError("Reabra la conversación antes de responder", 409);
 
-  const provider = getConnectionProvider({ provider: "WASENDER" });
-  if (!provider?.capabilities.text) throw new InboxError("El proveedor no admite texto", 409);
-
   const connection = await getPrisma().whatsAppConnection.findFirst({
     where: { id: conversation.connectionId, tenantId: actor.tenantId },
   });
+  if (connection?.provider === "META") throw new InboxError("El envío Meta desde la bandeja está deshabilitado", 409);
+  if (connection && !getConnectionProvider(connection).capabilities.text) throw new InboxError("El proveedor no admite texto", 409);
   if (!connection) throw new InboxError("Conexión no encontrada", 404);
   if (connection.status !== "CONNECTED") throw new InboxError("La conexión de WhatsApp no está conectada", 409);
   if (!conversation.contact.phone && !conversation.contact.externalId.includes("@")) {
@@ -854,7 +873,7 @@ async function markFailed(dedupeKey: string, error: unknown) {
 export async function retryFailedWebhooks(actor: CatalogActor, limit = 20) {
   assertInboxManager(actor.role);
   const failed = await getPrisma().webhookEvent.findMany({
-    where: { tenantId: actor.tenantId, status: "FAILED" },
+    where: { tenantId: actor.tenantId, status: "FAILED", provider: "WASENDER" },
     orderBy: { createdAt: "asc" },
     take: Math.min(Math.max(limit, 1), 50),
   });

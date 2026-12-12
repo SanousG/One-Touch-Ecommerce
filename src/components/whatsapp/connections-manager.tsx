@@ -42,10 +42,13 @@ export function ConnectionsManager({
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showQrForm, setShowQrForm] = useState(false);
+  const [showMetaForm, setShowMetaForm] = useState(false);
   const [qrForm, setQrForm] = useState({ name: "", expectedPhone: "" });
   const [qrSession, setQrSession] = useState<QrSession | null>(null);
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
   const qrInFlight = useRef(false);
+  const hasWasender = connections.some(connection => connection.provider === "WASENDER");
+  const canRegisterMeta = canEdit && providers.some(provider => provider.kind === "META" && provider.available);
 
   async function call(url: string, method: string, body?: unknown) {
     setBusy(true);
@@ -117,7 +120,7 @@ export function ConnectionsManager({
       const response = await fetch("/api/admin/whatsapp/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...qrForm, isPrimary: connections.length === 0 }),
+        body: JSON.stringify({ ...qrForm, isPrimary: true }),
       });
       const data = (await response.json()) as {
         error?: string;
@@ -205,24 +208,34 @@ export function ConnectionsManager({
     if (ok) setPendingDelete(null);
   }
 
+  async function submitMeta(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = Object.fromEntries(new FormData(event.currentTarget));
+    if (await call("/api/admin/whatsapp/connections", "POST", { ...fields, provider: "META" })) setShowMetaForm(false);
+  }
+
   return (
     <div className="mx-auto flex w-full max-w-5xl flex-col gap-5">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Integración de WhatsApp</h1>
-          <p className="mt-1 text-xs text-muted">Cada negocio usa una sola sesión y credenciales cifradas.</p>
+          <p className="mt-1 text-xs text-muted">Cada conexión mantiene su proveedor y su historial.</p>
         </div>
-        {canEdit && connections.length === 0 ? (
+        {canEdit && !hasWasender ? (
           <button type="button" onClick={() => setShowQrForm(true)} className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white">
             <Icon name="plus" size={17} /> Conectar con QR
           </button>
         ) : null}
+        {canRegisterMeta ? <button type="button" onClick={() => setShowMetaForm(value => !value)}
+          className="rounded-lg border border-primary px-4 py-2 text-sm font-semibold text-primary">Registrar Meta</button> : null}
       </div>
-      {connections.length > 0 ? (
-        <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
-          Este negocio ya tiene una cuenta de WhatsApp vinculada. Solo se permite una; elimínela para poder conectar otra.
-        </p>
-      ) : null}
+      {showMetaForm ? <form onSubmit={submitMeta} className="space-y-3 rounded-xl border border-border bg-surface p-4">
+        <p className="text-xs text-muted">Meta sintético: use IDs con prefijos 900 y 920. Para Meta oficial, use los IDs autorizados; el token se configura en el servidor.</p>
+        <label className="block text-xs">Nombre<input name="name" required maxLength={80} className={inputClass} /></label>
+        <label className="block text-xs">WABA ID<input name="wabaId" required pattern="[0-9]{1,32}" className={inputClass} /></label>
+        <label className="block text-xs">Phone Number ID<input name="phoneNumberId" required pattern="[0-9]{1,32}" className={inputClass} /></label>
+        <button type="submit" disabled={busy} className="rounded-lg bg-primary px-4 py-2 text-sm text-white">Guardar conexión Meta</button>
+      </form> : null}
 
       <section className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {providers.map((provider) => (
@@ -234,9 +247,8 @@ export function ConnectionsManager({
               </span>
             </div>
             <p className="mt-2 text-xs text-muted">
-              {provider.available
-                ? "Sesiones existentes, verificación de estado, webhooks y envío de texto/imagen/documento."
-                : "Proveedor futuro. No se registra como conexión activa en esta fase."}
+              {provider.kind === "WASENDER" ? "Vinculación por QR y envío de texto, imagen o documento."
+                : "Recepción oficial con WABA y Phone Number ID; envío oficial sujeto a autorización."}
             </p>
           </div>
         ))}
@@ -251,7 +263,7 @@ export function ConnectionsManager({
       {connections.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center">
           <p className="font-semibold">Sin conexiones configuradas</p>
-          <p className="mt-1 text-xs text-muted">Use «Conectar con QR» para vincular su WhatsApp Business y habilitar la bandeja.</p>
+          <p className="mt-1 text-xs text-muted">Vincule WhatsApp con QR o registre una conexión Meta habilitada.</p>
         </div>
       ) : (
         <div className="flex flex-col gap-3">
@@ -264,29 +276,35 @@ export function ConnectionsManager({
                     {connection.isPrimary ? <span className="rounded bg-primary-soft px-2 py-0.5 text-[10px] font-semibold text-primary">Principal</span> : null}
                   </div>
                   <p className="text-xs text-muted">
-                    {connection.providerLabel} · esperado: {connection.expectedPhone ?? "—"} · verificado: {connection.verifiedPhone ?? "—"} · {connection.providerStatus ?? "sin estado del proveedor"}
+                    {connection.providerLabel} · {connection.provider === "META"
+                      ? `WABA ${connection.metaWabaId ?? "—"} · Phone Number ID ${connection.metaPhoneNumberId ?? "—"}`
+                      : `esperado: ${connection.expectedPhone ?? "—"} · verificado: ${connection.verifiedPhone ?? "—"}`}
                   </p>
                   <p className={`mt-1 text-xs font-medium ${connection.status === "CONNECTED" ? "text-emerald-700" : "text-amber-700"}`}>
-                    {STATUS_LABELS[connection.status] ?? connection.status}
+                    {connection.provider === "META" && connection.status === "CONNECTED"
+                      ? (connection.metaSynthetic ? "Conexión sintética" : "Asignación configurada")
+                      : STATUS_LABELS[connection.status] ?? connection.status}
                   </p>
                   {connection.lastError ? <p className="mt-1 text-[11px] text-red-700">{connection.lastError}</p> : null}
                 </div>
                 {canEdit ? (
                   <div className="flex flex-wrap gap-2">
-                    {connection.status !== "CONNECTED" ? (
+                    {connection.provider === "WASENDER" && connection.status !== "CONNECTED" ? (
                       <button type="button" disabled={busy} onClick={() => openExistingQr(connection)} className="rounded-lg border border-primary px-3 py-2 text-xs font-semibold text-primary disabled:opacity-50">
                         Ver QR
                       </button>
                     ) : null}
-                    <button type="button" disabled={busy} onClick={() => call(`/api/admin/whatsapp/connections/${connection.id}/verify`, "POST")} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
-                      Guardar y verificar
-                    </button>
-                    <button type="button" disabled={busy} onClick={() => call(`/api/admin/whatsapp/connections/${connection.id}/disconnect`, "POST")} className="rounded-lg border border-border px-3 py-2 text-xs disabled:opacity-50">
+                    {connection.provider === "WASENDER" || (connection.available && connection.status !== "CONNECTED") ? (
+                      <button type="button" disabled={busy} onClick={() => call(`/api/admin/whatsapp/connections/${connection.id}/verify`, "POST")} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+                        {connection.provider === "META" ? "Reactivar" : "Guardar y verificar"}
+                      </button>
+                    ) : null}
+                    <button type="button" disabled={busy || connection.status === "DISCONNECTED"} onClick={() => call(`/api/admin/whatsapp/connections/${connection.id}/disconnect`, "POST")} className="rounded-lg border border-border px-3 py-2 text-xs disabled:opacity-50">
                       Desconectar
                     </button>
-                    <button type="button" disabled={busy} onClick={() => setPendingDelete({ id: connection.id, name: connection.name })} className="rounded-lg border border-red-200 px-3 py-2 text-xs text-red-700 disabled:opacity-50">
+                    {connection.provider === "WASENDER" ? <button type="button" disabled={busy} onClick={() => setPendingDelete({ id: connection.id, name: connection.name })} className="rounded-lg border border-red-200 px-3 py-2 text-xs text-red-700 disabled:opacity-50">
                       Eliminar
-                    </button>
+                    </button> : null}
                   </div>
                 ) : null}
               </div>

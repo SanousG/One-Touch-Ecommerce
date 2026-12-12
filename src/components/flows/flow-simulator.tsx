@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import { BLOCK_LABELS } from "@/lib/flows/types";
+import { metaDraftReady, metaOptions, prepareMetaDecision, resolveMetaReply } from "@/lib/flows/meta-preview";
 import type {
   FlowDiagramDTO,
   FlowNodeDTO,
@@ -56,9 +57,12 @@ export function FlowSimulator({ diagram, templates, globalFlows, productName, pr
       return;
     }
 
-    const nextSteps = steps + 1;
-    setSteps(nextSteps);
-    setTrace((current) => [...current, `${nextNode.config.label}${edge.label ? ` · ${edge.label}` : ""}`]);
+    advance(frame, nextNode, edge.label);
+  }
+
+  function advance(frame: Frame, nextNode: FlowNodeDTO, label?: string) {
+    setSteps(steps + 1);
+    setTrace((current) => [...current, `${nextNode.config.label}${label ? ` · ${label}` : ""}`]);
 
     if (nextNode.type === "GLOBAL_FLOW") {
       const snapshot = globalFlows[nextNode.config.globalFlowId];
@@ -90,6 +94,21 @@ export function FlowSimulator({ diagram, templates, globalFlows, productName, pr
     setFrame({ ...frame, nodeId: nextNode.id, diagram: frame.diagram });
   }
 
+  function answerMeta(optionId: string) {
+    if (!frame || ended || steps >= MAX_STEPS) return;
+    const scope = {
+      tenantId: "preview", connectionId: "preview", assignmentId: "preview",
+      participant: "preview", contextWamid: "wamid.preview",
+    };
+    const pending = prepareMetaDecision(frame.diagram, "draft", frame.nodeId, scope);
+    const result = pending && resolveMetaReply(frame.diagram, "draft", pending, { ...scope, optionId, replyType: pending.replyType });
+    if (!result) {
+      setEnded("Conecte el mensaje a una Decisión y conecte una salida por cada ID Meta");
+      return;
+    }
+    advance(frame, result.target, `Meta · ${optionId}`);
+  }
+
   return (
     <section className="flex h-full flex-col gap-3 p-4">
       <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
@@ -110,7 +129,8 @@ export function FlowSimulator({ diagram, templates, globalFlows, productName, pr
         </button>
       ) : (
         <div className="flex flex-col gap-3">
-          {currentNode ? <NodePreview node={currentNode} templates={templates} move={move} /> : null}
+          {currentNode && !(ended && currentNode.config.metaDraft)
+            ? <NodePreview node={currentNode} templates={templates} move={move} answerMeta={answerMeta} /> : null}
           <div className="flex items-center gap-2">
             <button type="button" onClick={reset} className="rounded-lg border border-border px-3 py-2 text-xs">Reiniciar</button>
             <span className="text-[11px] text-muted">Paso {steps}/{MAX_STEPS}</span>
@@ -136,11 +156,28 @@ function NodePreview({
   node,
   templates,
   move,
+  answerMeta,
 }: {
   node: FlowNodeDTO;
   templates: Record<string, TemplateSnapshotItem>;
   move: (handle?: string) => void;
+  answerMeta: (optionId: string) => void;
 }) {
+  const draft = node.type === "MESSAGE" ? node.config.metaDraft : undefined;
+  if (draft) {
+    if (!metaDraftReady(draft)) return <p className="text-xs text-red-700">Complete los campos del mensaje Meta.</p>;
+    return <div className="flex flex-col gap-2">
+      {draft.type === "list" && <p className="text-xs">{draft.header || draft.button}</p>}
+      <p className="whitespace-pre-wrap rounded-lg bg-background p-3 text-sm">
+        {draft.type === "template" ? `Plantilla oficial: ${draft.name} (${draft.language})` : draft.body}
+      </p>
+      {draft.type === "text" || draft.type === "template"
+        ? <button type="button" onClick={() => move()}>Continuar</button>
+        : metaOptions(draft).map(option => <button type="button" key={option.id}
+          className="rounded-lg border border-border px-3 py-2 text-left text-sm"
+          onClick={() => answerMeta(option.id)}>{option.label}</button>)}
+    </div>;
+  }
   if (node.type === "DECISION") {
     return (
       <div className="flex flex-col gap-2">

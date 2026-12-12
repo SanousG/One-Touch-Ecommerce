@@ -1,13 +1,15 @@
 import "server-only";
 import { createHash, randomBytes } from "node:crypto";
-import type { Prisma, WhatsAppConnectionStatus } from "@prisma/client";
+import { Prisma, type WhatsAppConnection, type WhatsAppConnectionStatus } from "@prisma/client";
 import { assertConnectionAdmin } from "../auth/permissions";
 import { getPrisma } from "../db/prisma";
 import { getApiCatalogContext, requireCatalogContext } from "../catalog/service";
 import type { CatalogActor } from "../catalog/service";
 import { decryptSecret, encryptSecret } from "./crypto";
+import { metaTransaction, verifyMetaDatabase } from "./meta/database";
+import { metaProfile, type MetaProfile } from "./meta/profile";
 import { toQrImage } from "./qr-image";
-import { getProvider, listProviders, requireProvider } from "./registry";
+import { getProvider, listProviders, metaProviderLabel, requireProvider } from "./registry";
 import { updateWasenderSessionWebhook } from "./providers/wasender/sessions";
 import type { ConnectionCredentials } from "./types";
 
@@ -34,6 +36,9 @@ export type ConnectionDTO = {
   lastCheckedAt: string | null;
   lastError: string | null;
   available: boolean;
+  metaWabaId: string | null;
+  metaPhoneNumberId: string | null;
+  metaSynthetic: boolean;
 };
 
 function webhookUrlFor(webhookId: string): string | null {
@@ -41,16 +46,14 @@ function webhookUrlFor(webhookId: string): string | null {
   return base ? `${base}/api/webhooks/whatsapp/wasender/${webhookId}` : null;
 }
 
-function toDTO(row: {
-  id: string; provider: "WASENDER" | "META"; name: string; expectedPhone: string | null;
-  verifiedPhone: string | null; externalSessionId: string | null; status: WhatsAppConnectionStatus; providerStatus: string | null;
-  isPrimary: boolean; webhookId: string; lastCheckedAt: Date | null; lastError: string | null;
-}): ConnectionDTO {
+function toDTO(row: WhatsAppConnection): ConnectionDTO {
   const provider = getProvider(row.provider);
+  const isMeta = row.provider === "META";
+  const base = (process.env.WHATSAPP_WEBHOOK_BASE_URL || "").replace(/\/+$/, "");
   return {
     id: row.id,
     provider: row.provider,
-    providerLabel: provider?.label ?? row.provider,
+    providerLabel: isMeta ? metaProviderLabel : provider?.label ?? row.provider,
     name: row.name,
     expectedPhone: row.expectedPhone,
     verifiedPhone: row.verifiedPhone,
@@ -58,11 +61,14 @@ function toDTO(row: {
     status: row.status,
     providerStatus: row.providerStatus,
     isPrimary: row.isPrimary,
-    webhookUrl: webhookUrlFor(row.webhookId),
+    webhookUrl: isMeta ? (base ? `${base}/api/webhooks/meta/whatsapp` : null) : webhookUrlFor(row.webhookId),
     webhookId: row.webhookId,
     lastCheckedAt: row.lastCheckedAt?.toISOString() ?? null,
     lastError: row.lastError,
-    available: provider?.available ?? false,
+    available: isMeta ? !!metaProfile() : provider?.available ?? false,
+    metaWabaId: row.metaWabaId,
+    metaPhoneNumberId: row.metaPhoneNumberId,
+    metaSynthetic: row.metaSynthetic,
   };
 }
 
@@ -76,6 +82,53 @@ export async function getApiWhatsAppActor(request: Request): Promise<CatalogActo
 
 export function providerCatalog() {
   return listProviders();
+}
+
+function metaRegistration(actor: CatalogActor, input: Record<string, unknown>, profile: MetaProfile) {
+  const wabaId = clean(input.wabaId, "WABA ID", 32, true);
+  const phoneNumberId = clean(input.phoneNumberId, "Phone Number ID", 32, true);
+  if (profile.kind === "local") {
+    if (!/^900\d{1,29}$/.test(wabaId) || !/^920\d{1,29}$/.test(phoneNumberId)) {
+      throw new WhatsAppError("Use IDs sintéticos: WABA 900… y Phone Number ID 920…");
+    }
+    return { wabaId, phoneNumberId, credentialRef: "synthetic" };
+  }
+  const binding = profile.binding;
+  const credentialRef = profile.synthetic ? "synthetic" : process.env.META_M42_CREDENTIAL_REF;
+  if (!binding || binding.tenantId !== actor.tenantId || actor.role !== "OWNER" ||
+      binding.wabaId !== wabaId || binding.phoneNumberId !== phoneNumberId ||
+      !credentialRef || !/^[\w-]{1,80}$/.test(credentialRef)) {
+    throw new WhatsAppError("Asignación Meta no autorizada", 403);
+  }
+  return { id: binding.connectionId, wabaId, phoneNumberId, credentialRef };
+}
+
+export async function createMetaConnection(actor: CatalogActor, input: Record<string, unknown>): Promise<ConnectionDTO> {
+  assertConnectionAdmin(actor.role);
+  const profile = metaProfile();
+  if (input.provider !== "META" || !profile) throw new WhatsAppError("Registro Meta no habilitado", 409);
+  const { id, wabaId, phoneNumberId, credentialRef } = metaRegistration(actor, input, profile);
+  const name = clean(input.name, "Nombre de conexión", 80, true);
+  const webhookId = randomBytes(24).toString("hex");
+  try {
+    return toDTO(await metaTransaction(async tx => {
+      await verifyMetaDatabase(tx, profile);
+      return tx.whatsAppConnection.create({
+        data: {
+          ...(id ? { id } : {}), tenantId: actor.tenantId, provider: "META", name, webhookId,
+          credentials: encryptSecret("{}"), status: "CONNECTED",
+          providerStatus: profile.synthetic ? "SYNTHETIC" : "CONFIGURED",
+          isPrimary: false, metaWabaId: wabaId, metaPhoneNumberId: phoneNumberId,
+          metaAssignment: 1, metaCredentialRef: credentialRef, metaSynthetic: profile.synthetic,
+        },
+      });
+    }));
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      throw new WhatsAppError("Ya existe una conexión con ese nombre o con esos identificadores Meta", 409);
+    }
+    throw new WhatsAppError("No se pudo registrar la conexión Meta", 503);
+  }
 }
 
 export async function listConnections(actor: CatalogActor): Promise<ConnectionDTO[]> {
@@ -148,7 +201,7 @@ export async function createConnectionFromQr(actor: CatalogActor, input: Record<
 
   // Un negocio solo puede asociar una cuenta de WhatsApp. Se verifica ANTES de
   // crear la sesión remota para no dejar sesiones huérfanas en WasenderAPI.
-  const existingCount = await getPrisma().whatsAppConnection.count({ where: { tenantId: actor.tenantId } });
+  const existingCount = await getPrisma().whatsAppConnection.count({ where: { tenantId: actor.tenantId, provider: "WASENDER" } });
   if (existingCount > 0) {
     throw new WhatsAppError("Este negocio ya tiene una cuenta de WhatsApp vinculada. Elimínela antes de conectar otra.", 409);
   }
@@ -166,7 +219,7 @@ export async function createConnectionFromQr(actor: CatalogActor, input: Record<
 
   try {
     const row = await getPrisma().$transaction(async (tx) => {
-      const count = await tx.whatsAppConnection.count({ where: { tenantId: actor.tenantId } });
+      const count = await tx.whatsAppConnection.count({ where: { tenantId: actor.tenantId, provider: "WASENDER" } });
       if (count > 0) {
         throw new WhatsAppError("Este negocio ya tiene una cuenta de WhatsApp vinculada. Elimínela antes de conectar otra.", 409);
       }
@@ -198,7 +251,7 @@ export async function createConnectionFromQr(actor: CatalogActor, input: Record<
 /** Consulta el estado de vinculación; al conectarse guarda el número real y marca CONNECTED. */
 export async function refreshQrConnection(actor: CatalogActor, id: string): Promise<{ connection: ConnectionDTO; qrCode: string | null }> {
   assertConnectionAdmin(actor.role);
-  const row = await findOwnedConnection(actor, id);
+  const row = await findOwnedConnection(actor, id, true);
   const provider = requireProvider(row.provider);
   if (!provider.getQrSession) throw new WhatsAppError("Este proveedor no permite consultar el estado por QR", 400);
   const credentials = JSON.parse(decryptSecret(row.credentials)) as ConnectionCredentials;
@@ -249,7 +302,7 @@ export async function refreshQrConnection(actor: CatalogActor, id: string): Prom
 /** Genera un QR nuevo para una conexión pendiente de vinculación (el anterior venció). */
 export async function regenerateQrConnection(actor: CatalogActor, id: string): Promise<{ connection: ConnectionDTO; qrCode: string | null; alreadyConnected: boolean }> {
   assertConnectionAdmin(actor.role);
-  const row = await findOwnedConnection(actor, id);
+  const row = await findOwnedConnection(actor, id, true);
   const provider = requireProvider(row.provider);
   if (!provider.regenerateQr) throw new WhatsAppError("Este proveedor no permite generar un QR nuevo", 400);
   const credentials = JSON.parse(decryptSecret(row.credentials)) as ConnectionCredentials;
@@ -299,9 +352,9 @@ export async function regenerateQrConnection(actor: CatalogActor, id: string): P
   return { connection: toDTO(updated), qrCode: (await toQrImage(rawQr)) ?? rawQr, alreadyConnected: false };
 }
 
-async function findOwnedConnection(actor: CatalogActor, id: string) {
+async function findOwnedConnection(actor: CatalogActor, id: string, wasenderOnly = false) {
   const row = await getPrisma().whatsAppConnection.findFirst({
-    where: { id, tenantId: actor.tenantId },
+    where: { id, tenantId: actor.tenantId, ...(wasenderOnly ? { provider: "WASENDER" } : {}) },
   });
   if (!row) throw new WhatsAppError("Conexión no encontrada", 404);
   return row;
@@ -310,6 +363,12 @@ async function findOwnedConnection(actor: CatalogActor, id: string) {
 export async function updateConnection(actor: CatalogActor, id: string, input: Record<string, unknown>): Promise<ConnectionDTO> {
   assertConnectionAdmin(actor.role);
   const existing = await findOwnedConnection(actor, id);
+  if (existing.provider === "META") {
+    const name = clean(input.name, "Nombre de conexión", 80, true);
+    return toDTO(await getPrisma().whatsAppConnection.update({
+      where: { id, tenantId: actor.tenantId, provider: "META" }, data: { name },
+    }));
+  }
   const { provider, credentials } = await credentialsFromInput(actor, input, existing);
   const sessionId = credentials.sessionId;
   await assertExternalSessionFree(actor, sessionId, id);
@@ -333,6 +392,25 @@ export async function updateConnection(actor: CatalogActor, id: string, input: R
 export async function verifyConnection(actor: CatalogActor, id: string): Promise<ConnectionDTO> {
   assertConnectionAdmin(actor.role);
   const row = await findOwnedConnection(actor, id);
+  if (row.provider === "META") {
+    const profile = metaProfile();
+    if (!profile || profile.synthetic !== row.metaSynthetic || !row.metaAssignment) {
+      throw new WhatsAppError("Conexión Meta no habilitada", 409);
+    }
+    const registration = metaRegistration(actor, { wabaId: row.metaWabaId, phoneNumberId: row.metaPhoneNumberId }, profile);
+    if (registration.id && registration.id !== id) throw new WhatsAppError("Asignación Meta no autorizada", 403);
+    return toDTO(await metaTransaction(async tx => {
+      await verifyMetaDatabase(tx, profile);
+      return tx.whatsAppConnection.update({
+        where: { id, tenantId: actor.tenantId, metaAssignment: row.metaAssignment },
+        data: {
+          status: "CONNECTED", providerStatus: profile.synthetic ? "SYNTHETIC" : "CONFIGURED",
+          metaCredentialRef: registration.credentialRef, metaAssignment: { increment: 1 },
+          lastCheckedAt: new Date(), lastError: null,
+        },
+      });
+    }));
+  }
   const provider = requireProvider(row.provider);
   const credentials = JSON.parse(decryptSecret(row.credentials)) as ConnectionCredentials;
   const externalId = row.externalSessionId ?? credentials.sessionId;
@@ -391,10 +469,13 @@ function normalized(value: string): string {
 
 export async function disconnectConnection(actor: CatalogActor, id: string): Promise<ConnectionDTO> {
   assertConnectionAdmin(actor.role);
-  await findOwnedConnection(actor, id);
+  const existing = await findOwnedConnection(actor, id);
   const row = await getPrisma().whatsAppConnection.update({
-    where: { id },
-    data: { status: "DISCONNECTED", providerStatus: null, lastCheckedAt: new Date() },
+    where: { id, tenantId: actor.tenantId },
+    data: {
+      status: "DISCONNECTED", providerStatus: null, lastCheckedAt: new Date(),
+      ...(existing.metaAssignment ? { metaAssignment: { increment: 1 } } : {}),
+    },
   });
   return toDTO(row);
 }
@@ -407,6 +488,7 @@ export async function disconnectConnection(actor: CatalogActor, id: string): Pro
 export async function deleteConnection(actor: CatalogActor, id: string): Promise<void> {
   assertConnectionAdmin(actor.role);
   const existing = await findOwnedConnection(actor, id);
+  if (existing.provider === "META") throw new WhatsAppError("Desconecte Meta para conservar su historial", 409);
 
   // Se borra primero la sesión remota (si el proveedor lo permite). Si falla,
   // se continúa con el borrado local para no dejar la conexión atascada.
@@ -425,7 +507,7 @@ export async function deleteConnection(actor: CatalogActor, id: string): Promise
     await tx.whatsAppConnection.delete({ where: { id } });
     if (existing.isPrimary) {
       const replacement = await tx.whatsAppConnection.findFirst({
-        where: { tenantId: actor.tenantId },
+        where: { tenantId: actor.tenantId, provider: "WASENDER" },
         orderBy: { createdAt: "asc" },
         select: { id: true },
       });
@@ -458,7 +540,7 @@ export async function hasPrimaryConnection(tenantId: string) {
 /** Expone solo DTOs al navegador; nunca credenciales. */
 export async function getInboxConnectionStatus(actor: CatalogActor) {
   const rows = await listConnections(actor);
-  const primary = rows.find((row) => row.isPrimary) ?? rows[0] ?? null;
+  const primary = rows.find((row) => row.isPrimary) ?? rows.find(row => row.status === "CONNECTED") ?? rows[0] ?? null;
   return {
     hasConfiguredConnection: rows.length > 0,
     status: primary?.status ?? "NOT_CONFIGURED",

@@ -17,7 +17,8 @@ export default async function ConfiguracionPage() {
     listTemplateTypes(catalogActor),
     listConnections(catalogActor),
   ]);
-  const primary = connections.find((connection) => connection.isPrimary) ?? connections[0] ?? null;
+  const primary = connections.find(connection => connection.isPrimary) ??
+    connections.find(connection => connection.provider === "WASENDER") ?? connections[0] ?? null;
   const connection = primary
     ? {
         status: primary.status,

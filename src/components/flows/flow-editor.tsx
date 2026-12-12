@@ -22,6 +22,8 @@ import { Icon } from "@/components/ui/icon";
 import { inputClass } from "@/components/catalog/products-view";
 import { FlowNodeCard, type FlowRFNode } from "./flow-node-card";
 import { FlowSimulator } from "./flow-simulator";
+import { MetaMessageFields } from "./meta-message-fields";
+import { metaOptions } from "@/lib/flows/meta-preview";
 import {
   BLOCK_LABELS,
   defaultConfig,
@@ -530,6 +532,7 @@ function FlowEditorInner({ flow, templates, globalFlows, canPublish }: Props) {
       {selected && !simulating ? (
         <BlockPropertiesDialog
           node={selected.data.node}
+          diagram={diagram}
           templates={editorTemplates}
           globalFlows={globalFlows}
           updateConfig={updateConfig}
@@ -1123,6 +1126,7 @@ function ConnectionDialog({
 
 function BlockPropertiesDialog({
   node,
+  diagram,
   templates,
   globalFlows,
   updateConfig,
@@ -1130,6 +1134,7 @@ function BlockPropertiesDialog({
   onClose,
 }: {
   node: FlowRFNode["data"]["node"];
+  diagram: FlowDiagramDTO;
   templates: TemplateDTO[];
   globalFlows: { id: string; name: string; published: boolean; version: number }[];
   updateConfig: (patch: Partial<FlowRFNode["data"]["node"]["config"]>) => void;
@@ -1151,6 +1156,7 @@ function BlockPropertiesDialog({
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <Inspector
             node={node}
+            diagram={diagram}
             templates={templates}
             globalFlows={globalFlows}
             updateConfig={updateConfig}
@@ -1164,18 +1170,26 @@ function BlockPropertiesDialog({
 
 function Inspector({
   node,
+  diagram,
   templates,
   globalFlows,
   updateConfig,
   removeSelected,
 }: {
   node: FlowRFNode["data"]["node"];
+  diagram: FlowDiagramDTO;
   templates: TemplateDTO[];
   globalFlows: { id: string; name: string; published: boolean; version: number }[];
   updateConfig: (patch: Partial<FlowRFNode["data"]["node"]["config"]>) => void;
   removeSelected: () => void;
 }) {
   const config = node.config;
+  const metaSources = diagram.nodes.flatMap(source => {
+    if (source.type !== "MESSAGE" || !source.config.metaDraft ||
+        !diagram.edges.some(edge => edge.source === source.id && edge.target === node.id)) return [];
+    const options = metaOptions(source.config.metaDraft);
+    return options.length ? [{ source, options }] : [];
+  });
   const available = templates.filter((template) =>
     template.isActive && (node.type === "CHECKOUT" ? template.type === "CHECKOUT" : isMessageTemplateType(template.type)),
   );
@@ -1207,7 +1221,10 @@ function Inspector({
           <input value={config.label} onChange={(event) => updateConfig({ label: event.target.value })} className={inputClass} />
         </label>
 
-        {node.type === "MESSAGE" ? (
+        {node.type === "MESSAGE" ? <MetaMessageFields draft={config.metaDraft} inputClass={inputClass}
+          onChange={metaDraft => updateConfig({ metaDraft })} /> : null}
+
+        {node.type === "MESSAGE" && !config.metaDraft ? (
           <div className="flex flex-col gap-2">
             <span className="text-xs font-medium text-muted">Plantillas (en orden)</span>
             {config.templateIds.map((id, index) => (
@@ -1244,6 +1261,11 @@ function Inspector({
               <input value={config.question} onChange={(event) => updateConfig({ question: event.target.value })} className={inputClass} />
             </label>
             <span className="text-xs font-medium text-muted">Opciones y ramas</span>
+            {metaSources.map(({ source, options }) => (
+              <button key={source.id} type="button" className="text-left text-xs font-medium text-primary"
+                disabled={options.length > 10}
+                onClick={() => updateConfig({ options })}>Usar IDs de {source.config.label}</button>
+            ))}
             {config.options.map((option, index) => (
               <div key={option.id} className="flex items-center gap-1">
                 <input
@@ -1262,6 +1284,7 @@ function Inspector({
             ))}
             <button
               type="button"
+              disabled={config.options.length >= (metaSources.length ? 10 : 6)}
               onClick={() => updateConfig({ options: [...config.options, { id: newId("option"), label: "Nueva opción" }] })}
               className="self-start text-xs font-medium text-primary"
             >

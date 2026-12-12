@@ -1,3 +1,5 @@
+import type { MetaDraft } from "./meta-preview";
+
 export const BLOCK_TYPES = [
   "START", "MESSAGE", "DECISION", "GLOBAL_FLOW", "CHECKOUT",
   "CHECKOUT_FIELD", "ORDER_SUMMARY", "ORDER_CONFIRMATION", "PAYMENT_PROOF", "END",
@@ -68,6 +70,7 @@ export type CheckoutPrompt = {
 };
 
 export type FlowNodeConfig = {
+  metaDraft?: MetaDraft;
   label: string;
   templateIds: string[];
   question: string;

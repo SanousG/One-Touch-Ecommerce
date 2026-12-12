@@ -9,6 +9,7 @@ export async function GET(request: Request) {
       actor,
       url.searchParams.get("status") ?? undefined,
       url.searchParams.get("q") ?? undefined,
+      url.searchParams.get("connection") ?? undefined,
     );
     return Response.json({ conversations });
   } catch (error) {

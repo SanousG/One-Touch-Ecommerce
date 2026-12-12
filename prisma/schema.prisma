@@ -171,6 +171,9 @@ enum OutboundStatus {
   SENT
   FAILED
   UNCERTAIN
+  SENDING
+  ACCEPTED
+  UNCONFIRMED
 }
 
 enum ConversationEventType {
@@ -793,6 +796,11 @@ model WhatsAppConnection {
   messages           ConversationMessage[]
   webhookEvents      WebhookEvent[]
   outboundMessages   OutboundMessage[]
+  metaWabaId         String?
+  metaPhoneNumberId  String?                  @unique
+  metaAssignment     Int?
+  metaCredentialRef  String?
+  metaSynthetic      Boolean                  @default(false)
 
   @@unique([tenantId, name])
   @@index([tenantId, isPrimary])
@@ -901,10 +909,15 @@ model WebhookEvent {
   error        String?
   createdAt    DateTime             @default(now())
   processedAt  DateTime?
+  metaAssignment Int?
+  metaAttempts   Int                  @default(0)
+  metaAvailableAt DateTime             @default(now())
+  metaLeaseUntil DateTime?
   tenant       Tenant?              @relation(fields: [tenantId], references: [id], onDelete: SetNull)
   connection   WhatsAppConnection?  @relation(fields: [connectionId], references: [id], onDelete: SetNull)
 
   @@index([tenantId, createdAt])
+  @@index([provider, status, metaAvailableAt])
   @@map("webhook_events")
 }
 
@@ -930,6 +943,8 @@ model OutboundMessage {
   connection            WhatsAppConnection  @relation(fields: [connectionId], references: [id], onDelete: Cascade)
   conversation          Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   message               ConversationMessage @relation(fields: [conversationMessageId], references: [id], onDelete: Cascade)
+  metaSnapshot          Json?
+  metaConsumedAt        DateTime?
 
   @@unique([connectionId, providerMessageId])
   @@index([status, nextAttemptAt])

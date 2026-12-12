@@ -13,6 +13,10 @@ const nextConfig: NextConfig = {
     ];
   },
   output: "standalone",
+  outputFileTracingExcludes: {
+    // The production server trace also sees Next CLI/build helpers.
+    "next-server": ["**/next/dist/compiled/cross-spawn/**"],
+  },
   reactStrictMode: true,
   turbopack: {
     rules: {

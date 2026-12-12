@@ -10,7 +10,7 @@ export async function processOutboundBatch(limit = 5): Promise<OutboxResult> {
   const prisma = getPrisma();
   const result: OutboxResult = { processed: 0, sent: 0, failed: 0 };
   const pending = await prisma.outboundMessage.findMany({
-    where: { status: "PENDING", nextAttemptAt: { lte: new Date() } },
+    where: { status: "PENDING", nextAttemptAt: { lte: new Date() }, connection: { provider: "WASENDER" } },
     orderBy: { createdAt: "asc" },
     take: limit,
   });

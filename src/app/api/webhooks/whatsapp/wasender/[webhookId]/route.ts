@@ -10,6 +10,7 @@ type Context = { params: Promise<{ webhookId: string }> };
 export async function POST(request: Request, { params }: Context) {
   const { webhookId } = await params;
   const connection = await getConnectionByWebhookId(webhookId);
+  if (connection?.provider === "META") return Response.json({ error: "Webhook no encontrado" }, { status: 404 });
   if (!connection) return Response.json({ error: "Webhook no encontrado" }, { status: 404 });
 
   const signature = request.headers.get("x-webhook-signature");

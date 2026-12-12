@@ -6,9 +6,9 @@ config({ path: ".env" });
 
 // En Docker los valores llegan como variables de entorno del contenedor.
 // El valor alternativo solo permite compilar la imagen sin exponer secretos.
-const databaseUrl =
-  process.env.DATABASE_URL ??
-  "postgresql://placeholder:placeholder@localhost:5432/placeholder?schema=public";
+const placeholder = "postgresql://placeholder:placeholder@localhost:5432/placeholder?schema=public";
+const databaseUrl = process.env.VERCEL === "1" ? placeholder
+  : process.env.DIRECT_URL || process.env.DATABASE_URL || placeholder;
 
 export default defineConfig({
   schema: "prisma/schema.prisma",

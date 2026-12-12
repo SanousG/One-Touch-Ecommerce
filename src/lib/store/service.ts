@@ -79,7 +79,7 @@ function priceLabel(variants: StoreVariantDTO[]): { priceFrom: string | null; pr
 /** El número público es el de la conexión activa; el campo del tenant es solo respaldo. */
 export async function resolveStoreWhatsappPhone(tenantId: string, fallback: string | null): Promise<string | null> {
   const connection = await getPrisma().whatsAppConnection.findFirst({
-    where: { tenantId, status: "CONNECTED" },
+    where: { tenantId, status: "CONNECTED", provider: "WASENDER" },
     orderBy: [{ isPrimary: "desc" }, { createdAt: "desc" }],
     select: { verifiedPhone: true, expectedPhone: true },
   });

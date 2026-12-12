@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Icon } from "@/components/ui/icon";
@@ -25,6 +25,8 @@ type Props = {
   conversations: ConversationDTO[];
   detail: ConversationDetailDTO | null;
   connection: { hasConfiguredConnection: boolean; status: string; verified: boolean };
+  connections: Array<{ id: string; name: string; providerLabel: string }>;
+  metaMessages: Array<{ flowVersionId: string; messageNode: string; label: string }>;
   templates: TemplateOption[];
   users: Array<{ id: string; name: string }>;
 };
@@ -35,12 +37,23 @@ const STATUS_LABELS: Record<string, string> = {
   RESOLVED: "Resuelta",
 };
 
-export function InboxView({ conversations, detail: serverDetail, connection, templates, users }: Props) {
+const subscribeToClient = () => () => {};
+
+function InboxTime({ value }: { value: string }) {
+  const client = useSyncExternalStore(subscribeToClient, () => true, () => false);
+  const time = new Date(value).toLocaleTimeString(client ? undefined : "es-PE", {
+    hour: "2-digit", minute: "2-digit", timeZone: client ? undefined : "UTC",
+  });
+  return <time dateTime={value}>{time}</time>;
+}
+
+export function InboxView({ conversations, detail: serverDetail, connection, connections, metaMessages, templates, users }: Props) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const [loadedDetail, setLoadedDetail] = useState<ConversationDetailDTO | null>(null);
   const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [metaSelection, setMetaSelection] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -55,6 +68,7 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const sendingRef = useRef(false);
+  const metaRetry = useRef<{ fingerprint: string; operationId: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -75,6 +89,16 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
         ? loadedDetail
         : null
     : null;
+
+  function inboxUrl(changes: Record<string, string>) {
+    const params = new URLSearchParams(searchParams.toString());
+    for (const [name, value] of Object.entries(changes)) {
+      if (value) params.set(name, value);
+      else params.delete(name);
+    }
+    const query = params.toString();
+    return query ? `/dashboard/conversations?${query}` : "/dashboard/conversations";
+  }
 
   const acceptByKind: Record<typeof fileKind, string> = {
     image: "image/jpeg,image/png,image/webp,image/gif",
@@ -234,7 +258,7 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
     conversationRequestRef.current = requestId;
     setLoadingConversationId(id);
     setError(null);
-    window.history.pushState(null, "", `/dashboard/conversations?conversation=${encodeURIComponent(id)}`);
+    window.history.pushState(null, "", inboxUrl({ conversation: id }));
 
     try {
       let lastError = "No se pudo abrir la conversación";
@@ -255,6 +279,7 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
       if (conversationRequestRef.current === requestId) {
         if (detail?.id !== loaded.id) {
           setDraft("");
+          setMetaSelection("");
           setAttachment(null);
           setRecordedAudio(null);
           setTemplatePanel(false);
@@ -325,6 +350,41 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
     }
   }
 
+  async function simulateMeta(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!detail?.metaSimulation || sendingRef.current) return;
+    const selected = metaMessages.find(message => `${message.flowVersionId}/${message.messageNode}` === metaSelection);
+    const content = selected ? { flowVersionId: selected.flowVersionId, messageNode: selected.messageNode } : { text: draft.trim() };
+    const fingerprint = JSON.stringify([detail.id, content]);
+    const operationId = metaRetry.current?.fingerprint === fingerprint ? metaRetry.current.operationId : crypto.randomUUID();
+    metaRetry.current = { fingerprint, operationId };
+    sendingRef.current = true;
+    setBusy(true);
+    setError(null);
+    setStatus(null);
+    try {
+      const response = await fetch(`/api/admin/conversations/${detail.id}/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "meta-simulation", operationId, ...content }),
+      });
+      const data = (await response.json()) as { status?: string; error?: string };
+      if (!response.ok) { setError(data.error ?? "No se pudo simular el envío"); return; }
+      if (data.status === "ACCEPTED") {
+        setStatus("Mensaje simulado registrado.");
+      } else {
+        setError(`Resultado de simulación: ${data.status ?? "sin confirmar"}.`);
+      }
+      metaRetry.current = null;
+      setDraft("");
+      router.refresh();
+    } catch {
+      setError("No se pudo confirmar el resultado. Puede reintentar el mismo mensaje.");
+    } finally {
+      sendingRef.current = false;
+      setBusy(false);
+    }
+  }
+
   const products = (detail?.context?.products ?? []) as ContextProduct[];
 
   return (
@@ -337,7 +397,7 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
         <span className={`rounded-full px-3 py-1 text-xs font-semibold ${connection.verified ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>
           {connection.hasConfiguredConnection
             ? `${connection.verified ? "WhatsApp conectado" : "WhatsApp " + connection.status.toLowerCase()}`
-            : "Sin conexión WasenderAPI"}
+            : "Sin conexión de WhatsApp"}
         </span>
       </div>
 
@@ -351,12 +411,17 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
               <Icon name="search" size={17} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
               <input placeholder="Buscar cliente o chat" className={`${inputClass} pl-8`} onChange={(event) => {
                 const q = event.target.value;
-                router.replace(q ? `/dashboard/conversations?q=${encodeURIComponent(q)}` : "/dashboard/conversations");
+                router.replace(inboxUrl({ q, conversation: "" }));
               }} />
             </div>
+            {connections.length > 0 ? <select aria-label="Conexión de WhatsApp" className={`${inputClass} mt-2`}
+              value={searchParams.get("connection") ?? ""} onChange={event => router.replace(inboxUrl({ connection: event.target.value, conversation: "" }))}>
+              <option value="">Todas las conexiones</option>
+              {connections.map(item => <option key={item.id} value={item.id}>{item.name} · {item.providerLabel}</option>)}
+            </select> : null}
             <div className="mt-2 flex gap-1 text-xs">
               {[["", "Todas"], ["PENDING", "Por atender"], ["HUMAN", "En atención"]].map(([value, label]) => (
-                <button key={value} type="button" onClick={() => router.replace(value ? `/dashboard/conversations?status=${value}` : "/dashboard/conversations")} className="rounded-lg bg-background px-2 py-1 text-muted hover:text-primary">
+                <button key={value} type="button" onClick={() => router.replace(inboxUrl({ status: value, conversation: "" }))} className="rounded-lg bg-background px-2 py-1 text-muted hover:text-primary">
                   {label}
                 </button>
               ))}
@@ -378,11 +443,14 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-semibold">{conversation.contactName}</span>
-                  <span className="shrink-0 text-[10px] text-muted">{new Date(conversation.lastMessageAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                  <span className="shrink-0 text-[10px] text-muted"><InboxTime value={conversation.lastMessageAt} /></span>
                 </div>
                 <p className="truncate text-xs text-muted">{conversation.lastMessage ?? "Sin mensajes"}</p>
                 <div className="mt-1 flex items-center gap-2">
                   <span className="rounded-full bg-background px-2 py-0.5 text-[10px] text-muted">{STATUS_LABELS[conversation.status] ?? conversation.status}</span>
+                  <span className="text-[10px] text-muted">
+                    {conversation.provider === "META" ? "Meta" : "WasenderAPI"}
+                  </span>
                   {conversation.unreadCount > 0 ? <span className="rounded-full bg-primary px-1.5 text-[10px] text-white">{conversation.unreadCount}</span> : null}
                   {loadingConversationId === conversation.id ? <span className="text-[10px] text-muted">Abriendo…</span> : null}
                 </div>
@@ -400,11 +468,11 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
                 <div className="min-w-0">
                   <p className="truncate text-sm font-semibold">{detail.contactName}</p>
                   <p className="truncate text-xs text-muted">
-                    {detail.contactPhone ?? detail.contactLid ?? "Identidad externa"} · {STATUS_LABELS[detail.status] ?? detail.status}
+                    {detail.contactPhone ?? detail.contactBsuid ?? detail.contactLid ?? "Identidad externa"} · {STATUS_LABELS[detail.status] ?? detail.status}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {detail.mode === "HUMAN" || detail.assignedTo ? (
+                  {detail.provider !== "META" && (detail.mode === "HUMAN" || detail.assignedTo) ? (
                     <button type="button" disabled={busy} onClick={() => post(`/api/admin/conversations/${detail.id}/action`, { action: "BOT" })} className="rounded-lg border border-primary px-3 py-1.5 text-xs font-semibold text-primary disabled:opacity-50">Activar bot</button>
                   ) : null}
                   {detail.status === "PENDING" || !detail.assignedTo ? (
@@ -422,7 +490,7 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
                 {detail.messages.length === 0 ? <p className="text-xs text-muted">Aún no hay mensajes en esta conversación.</p> : detail.messages.map((message) => (
                   <div key={message.id} className={`flex ${message.direction === "OUTBOUND" ? "justify-end" : "justify-start"}`}>
                     <div className={`max-w-[75%] rounded-xl px-3 py-2 text-sm shadow-sm ${message.direction === "OUTBOUND" ? "rounded-br-none bg-primary text-white" : "rounded-bl-none border border-border bg-surface"}`}>
-                      <p className="mb-1 text-[10px] opacity-70">{message.author ?? (message.direction === "OUTBOUND" ? "Vendedor" : "Cliente")} · {new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</p>
+                      <p className="mb-1 text-[10px] opacity-70">{message.author ?? (message.direction === "OUTBOUND" ? "Vendedor" : "Cliente")} · <InboxTime value={message.createdAt} /></p>
                       {message.kind === "IMAGE" ? (
                         message.media?.status === "ready" && message.media.path ? (
                            <ImageBubble
@@ -463,6 +531,11 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
                         )
                       ) : null}
                       {message.content ? <p className="whitespace-pre-wrap">{message.content}</p> : null}
+                      {message.media?.meta?.replyType ? (
+                        <p className="mt-1 text-[10px] opacity-70">
+                          {message.media.meta.replyType === "list_reply" ? "Respuesta de lista" : "Respuesta de botón"}
+                        </p>
+                      ) : null}
                       {!message.content && !["IMAGE", "VIDEO", "AUDIO"].includes(message.kind) ? <p className="whitespace-pre-wrap">(sin texto)</p> : null}
                       <p className="mt-1 text-[10px] opacity-70">{message.status}</p>
                     </div>
@@ -470,7 +543,24 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
                 ))}
               </div>
 
-              <div className="border-t border-border bg-surface p-3">
+              {detail.provider === "META" ? (
+                detail.metaSimulation && detail.status !== "RESOLVED" ? (
+                  <form onSubmit={simulateMeta} className="space-y-2 border-t border-border bg-surface p-3">
+                    <p className="text-xs text-muted">Simulación Meta. No se envía a WhatsApp.</p>
+                    {metaMessages.length > 0 ? <select aria-label="Bloque Meta guardado" value={metaSelection}
+                      onChange={event => setMetaSelection(event.target.value)} className={inputClass}>
+                      <option value="">Escribir texto</option>
+                      {metaMessages.map(item => {
+                        const id = `${item.flowVersionId}/${item.messageNode}`;
+                        return <option key={id} value={id}>{item.label}</option>;
+                      })}
+                    </select> : null}
+                    {!metaSelection ? <textarea aria-label="Texto Meta simulado" required maxLength={4096}
+                      value={draft} onChange={event => setDraft(event.target.value)} className={inputClass} /> : null}
+                    <button type="submit" disabled={busy} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white">Simular envío</button>
+                  </form>
+                ) : <p className="border-t border-border bg-surface p-3 text-xs text-muted">Envío Meta deshabilitado para esta conversación.</p>
+              ) : <div className="border-t border-border bg-surface p-3">
                 <div className="rounded-lg border border-border bg-background p-2">
                   {(attachment || recordedAudio || recording) ? (
                     <div className="mb-2 flex flex-wrap items-center gap-2 rounded-md bg-surface px-2 py-1.5 text-xs">
@@ -500,7 +590,7 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
                       <button
                         type="button"
                         title="Añadir imagen, video, audio o plantilla"
-                        disabled={busy || !connection.verified || recording}
+                         disabled={busy || detail.connectionStatus !== "CONNECTED" || recording}
                         onClick={() => setAttachMenu((open) => !open)}
                         className="rounded-lg border border-border p-2 text-muted hover:bg-surface hover:text-primary disabled:opacity-50"
                       >
@@ -511,7 +601,7 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
                         type="file"
                         accept={acceptByKind[fileKind]}
                         className="hidden"
-                        disabled={busy || !connection.verified}
+                         disabled={busy || detail.connectionStatus !== "CONNECTED"}
                         onChange={(event) => {
                           setAttachment(event.target.files?.[0] ?? null);
                           setRecordedAudio(null);
@@ -554,7 +644,7 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
                     <button
                       type="button"
                       onClick={() => void send()}
-                      disabled={busy || recording || !connection.verified || (!draft.trim() && !attachment && !recordedAudio)}
+                       disabled={busy || recording || detail.connectionStatus !== "CONNECTED" || (!draft.trim() && !attachment && !recordedAudio)}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
                     >
                       Enviar <Icon name="arrow" size={15} />
@@ -586,8 +676,8 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
                     </div>
                   ) : null}
                 </div>
-              </div>
-              {!connection.verified ? <p className="px-3 pb-3 text-[11px] text-amber-700">La conexión no está verificada; no se pueden encolar mensajes.</p> : null}
+              </div>}
+              {detail.provider !== "META" && detail.connectionStatus !== "CONNECTED" ? <p className="px-3 pb-3 text-[11px] text-amber-700">La conexión no está verificada; no se pueden encolar mensajes.</p> : null}
             </>
           )}
         </section>
@@ -626,12 +716,12 @@ export function InboxView({ conversations, detail: serverDetail, connection, tem
                   {users.map((user) => <option key={user.id} value={user.id}>{user.name}</option>)}
                 </select>
               </div>
-              {products.length > 0 ? (
+              {detail.provider === "WASENDER" && products.length > 0 ? (
                 <button type="button" onClick={() => setShowOrder((value) => !value)} className="mt-4 w-full rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white">
                   Crear pedido manual
                 </button>
               ) : null}
-              {showOrder ? <OrderPrefill conversationId={detail.id} products={products} phone={detail.contactPhone ?? ""} name={detail.contactName} onDone={() => { setShowOrder(false); router.refresh(); }} /> : null}
+              {detail.provider === "WASENDER" && showOrder ? <OrderPrefill conversationId={detail.id} products={products} phone={detail.contactPhone ?? ""} name={detail.contactName} onDone={() => { setShowOrder(false); router.refresh(); }} /> : null}
             </>
           )}
         </aside>

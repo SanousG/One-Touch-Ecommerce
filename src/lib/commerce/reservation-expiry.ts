@@ -53,7 +53,7 @@ async function enqueueExpirationNotice(
   const conversation = await reopenPaymentRequest(tx, input.tenantId, input.conversationId);
   if (!conversation || !input.conversationId) return;
   const connection = await tx.whatsAppConnection.findFirst({
-    where: { id: conversation.connectionId, tenantId: input.tenantId, status: "CONNECTED" },
+    where: { id: conversation.connectionId, tenantId: input.tenantId, status: "CONNECTED", provider: "WASENDER" },
     select: { id: true },
   });
   const to = conversation.contact.phone ?? conversation.contact.externalId;
