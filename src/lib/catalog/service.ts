@@ -1,5 +1,4 @@
 import "server-only";
-import { redirect } from "next/navigation";
 import { Prisma } from "@prisma/client";
 import { getAuth } from "../auth/auth";
 import {
@@ -99,7 +98,10 @@ async function resolveActor(userId: string, tenantId?: string): Promise<CatalogA
 /** Contexto para páginas: redirige al onboarding si no hay negocio activo. */
 export async function requireCatalogContext(): Promise<CatalogActor> {
   const { user, activeTenant } = await requireDashboardContext();
-  if (!activeTenant) redirect("/onboarding");
+  if (!activeTenant) {
+    const { redirect } = await import("next/navigation");
+    return redirect("/onboarding");
+  }
   return resolveActor(user.id, activeTenant.id);
 }
 

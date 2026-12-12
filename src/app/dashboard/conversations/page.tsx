@@ -24,7 +24,12 @@ export default async function ConversationsPage({ searchParams }: { searchParams
   ]);
   const primary = connections.find(connection => connection.id === filters.connection) ??
     connections.find(connection => connection.isPrimary) ?? connections[0];
-  const metaFlows = conversations.some(conversation => conversation.metaSimulation)
+  let detail = null;
+  if (filters.conversation) {
+    try { detail = await getConversation(actor, filters.conversation); } catch { detail = null; }
+  }
+  const metaFlows = (detail?.metaSimulation || detail?.metaSending ||
+      conversations.some(conversation => conversation.metaSimulation || conversation.metaSending))
     ? await getPrisma().salesFlow.findMany({
       where: { tenantId: actor.tenantId, draftVersionId: { not: null } },
       select: { name: true, draft: { select: { id: true, nodes: true, edges: true } } },
@@ -33,14 +38,10 @@ export default async function ConversationsPage({ searchParams }: { searchParams
   const metaMessages = metaFlows.flatMap(({ name, draft }) => draft
     ? normalizeDiagram(draft).nodes.flatMap(node => {
       const message = node.config.metaDraft;
-      return message && message.type !== "template" && metaDraftReady(message)
-        ? [{ flowVersionId: draft.id, messageNode: node.id, label: `${name} · ${node.config.label} (${message.type})` }] : [];
+      return message && metaDraftReady(message)
+        ? [{ flowVersionId: draft.id, messageNode: node.id, label: `${name} · ${node.config.label} (${message.type})`,
+          template: message.type === "template" }] : [];
     }) : []);
-
-  let detail = null;
-  if (filters.conversation) {
-    try { detail = await getConversation(actor, filters.conversation); } catch { detail = null; }
-  }
 
   return (
     <InboxView

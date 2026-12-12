@@ -1,5 +1,5 @@
 import type { Provider } from "./types";
-import { metaRegistrationProfile } from "./meta/profile";
+import { managedOnboardingEnabled, metaRegistrationProfile } from "./meta/profile";
 import { wasenderProvider } from "./providers/wasender/adapter";
 
 /** El adaptador legado usa este contrato. Meta procesa HMAC y Graph en su propia cola. */
@@ -18,16 +18,16 @@ export function listProviders(tenantId: string): Array<{
 }> {
   return [
     {
+      kind: "META",
+      label: metaProviderLabel,
+      available: managedOnboardingEnabled() || !!metaRegistrationProfile(tenantId),
+      capabilities: { text: true, image: false, video: false, audio: false, document: false, status: true, verify: false, webhook: true },
+    },
+    {
       kind: "WASENDER",
       label: "WasenderAPI",
       available: true,
       capabilities: wasenderProvider.capabilities,
-    },
-    {
-      kind: "META",
-      label: metaProviderLabel,
-      available: !!metaRegistrationProfile(tenantId),
-      capabilities: { text: true, image: false, video: false, audio: false, document: false, status: true, verify: false, webhook: true },
     },
   ];
 }

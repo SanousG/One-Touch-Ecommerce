@@ -1,4 +1,4 @@
-import { whatsappErrorResponse } from "@/lib/whatsapp/http";
+import { assertWhatsAppMutationOrigin, whatsappErrorResponse } from "@/lib/whatsapp/http";
 import { createMetaConnection, getApiWhatsAppActor, listConnections } from "@/lib/whatsapp/service";
 
 export async function GET(request: Request) {
@@ -12,6 +12,7 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
+    assertWhatsAppMutationOrigin(request);
     const actor = await getApiWhatsAppActor(request);
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
     return Response.json({ connection: await createMetaConnection(actor, body ?? {}) }, { status: 201 });

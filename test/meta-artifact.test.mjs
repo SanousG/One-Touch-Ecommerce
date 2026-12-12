@@ -29,11 +29,11 @@ test("Next: la copia instalada se audita, pero el standalone y todas las trazas 
   assert.deepEqual(shipped.filter(path => /^\.env(?:\.local|\.production(?:\.local)?|)$/i.test(path.split("/").at(-1))), []);
 });
 
-test("Functions Meta: Node 26, cuatro límites de 30 s y un solo trigger Queue sin horarios activos", () => {
+test("Functions Meta: Node 26, límites de 30 s y un solo trigger Queue sin horarios activos", () => {
   assert.equal(json("package.json").engines.node, "26.x");
   const { functions } = json(join(nextDir, "server/functions-config-manifest.json"));
   for (const route of ["/api/webhooks/meta/whatsapp", "/api/internal/meta/queue",
-    "/api/internal/meta/operator", "/api/internal/meta/reconcile"]) {
+    "/api/internal/meta/operator", "/api/internal/meta/reconcile", "/api/internal/meta/approval"]) {
     assert.equal(functions[route]?.maxDuration, 30, route);
     assert.notEqual(functions[route]?.runtime, "edge", route);
   }

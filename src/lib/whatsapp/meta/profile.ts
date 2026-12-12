@@ -29,7 +29,7 @@ export function syntheticIdentity(sender?: Sender) {
 }
 
 export type MetaProfile = {
-  kind: "local" | "hosted-synthetic" | "official-test";
+  kind: "local" | "hosted-synthetic" | "official-test" | "managed";
   synthetic: boolean;
   binding?: { tenantId: string; connectionId: string; wabaId: string; phoneNumberId: string; recipient: string; bsuid?: string };
   database?: { name: string; role: string; marker: string };
@@ -56,6 +56,7 @@ export function syntheticMetaIds(wabaId: string, phoneNumberId: string) {
 export function metaRegistrationProfile(tenantId: string, env = process.env) {
   if (env.META_REGISTRATION_ENABLED !== "true") return null;
   if (localMetaEnabled(env)) return { synthetic: true, binding: null };
+  if (env.VERCEL !== undefined && (env.VERCEL !== "1" || env.VERCEL_ENV !== "production")) return null;
   const binding = configuredAssignment(env);
   if (!binding || binding.tenantId !== tenantId) return null;
   const synthetic = env.META_M42_MODE === "hosted-synthetic";
@@ -64,15 +65,25 @@ export function metaRegistrationProfile(tenantId: string, env = process.env) {
   return validIds ? { synthetic, binding } : null;
 }
 
-export function metaProfile(env = process.env): MetaProfile | null {
-  if (localMetaEnabled(env)) return { kind: "local", synthetic: true };
-  const kind = env.META_M42_MODE;
-  if (env.VERCEL !== "1" || env.VERCEL_ENV !== "production" ||
-      env.VERCEL_PROJECT_PRODUCTION_URL !== env.META_M42_PROJECT_HOST ||
-      !/^(?:ventas\.onetouch\.com\.pe|one-touch-ecommerce(?:-[a-z0-9-]+)?\.vercel\.app)$/.test(env.META_M42_PROJECT_HOST ?? "") ||
-      env.META_M42_ENABLE_INGRESS !== "true" || (kind !== "hosted-synthetic" && kind !== "official-test") ||
-      !(env.META_DATABASE_CA_CERT || env.DATABASE_CA_CERT)?.includes("-----BEGIN CERTIFICATE-----") ||
-      !operationIdPattern.test(env.META_M42_DB_MARKER ?? "")) return null;
+export function hostedMetaProject(env = process.env, host = env.META_PROJECT_HOST || env.META_M42_PROJECT_HOST) {
+  return env.VERCEL === "1" && env.VERCEL_ENV === "production" &&
+    env.VERCEL_PROJECT_PRODUCTION_URL === host &&
+    /^(?:ventas\.onetouch\.com\.pe|one-touch-ecommerce(?:-[a-z0-9-]+)?\.vercel\.app)$/.test(host ?? "");
+}
+
+export function managedOnboardingEnabled(env = process.env) {
+  if (env.VERCEL === "1") return env.VERCEL_ENV === "production" && env.META_MANAGED_ONBOARDING_ENABLED !== "false";
+  return env.VERCEL === undefined && env.META_MANAGED_ONBOARDING_ENABLED === "true" &&
+    (env.NODE_ENV !== "production" || localMetaEnabled(env));
+}
+
+function hostedDatabase(kind: MetaProfile["kind"], env: NodeJS.ProcessEnv) {
+  const managed = kind === "managed";
+  const host = managed ? env.META_DB_HOST : env.META_M42_DB_HOST;
+  const user = managed ? env.META_DB_USER : env.META_M42_DB_USER;
+  const marker = managed ? env.META_DB_MARKER : env.META_M42_DB_MARKER;
+  if (!(env.META_DATABASE_CA_CERT || env.DATABASE_CA_CERT)?.includes("-----BEGIN CERTIFICATE-----") ||
+      !operationIdPattern.test(marker ?? "")) return null;
   let url: URL;
   try {
     url = new URL(env.META_DATABASE_URL || env.DATABASE_URL || "");
@@ -85,14 +96,28 @@ export function metaProfile(env = process.env): MetaProfile | null {
   } catch { return null; }
   const [role, reference, ...extra] = url.username.split(".");
   if (!/^postgres(?:ql)?:$/.test(url.protocol) || !/^[a-z0-9-]+\.pooler\.supabase\.com$/.test(url.hostname) ||
-      url.hostname !== env.META_M42_DB_HOST || url.port !== "6543" || url.pathname !== "/postgres" ||
+      url.hostname !== host || url.port !== "6543" || url.pathname !== "/postgres" ||
       !/^ecommerce_runtime_[a-z0-9_]+$/.test(role) || !/^[a-z0-9]+$/.test(reference ?? "") || extra.length ||
-      url.hash || url.username !== env.META_M42_DB_USER || !url.password ||
+      url.hash || url.username !== user || !url.password ||
       url.searchParams.get("sslmode") !== "verify-full" ||
       [...url.searchParams.keys()].some(key => !["sslmode", "schema", "pgbouncer"].includes(key) ||
         url.searchParams.getAll(key).length !== 1) ||
       (url.searchParams.get("schema") ?? "public") !== "public") return null;
-  const database = { name: "postgres", role, marker: `ecommerce-meta-m42:${kind}:${env.META_M42_DB_MARKER}` };
+  return { name: "postgres", role, marker: managed ? `ecommerce-meta-managed:${marker}` : `ecommerce-meta-m42:${kind}:${marker}` };
+}
+
+export function metaProfile(env = process.env): MetaProfile | null {
+  if (localMetaEnabled(env)) return { kind: "local", synthetic: true };
+  if (env.META_MANAGED_INGRESS_ENABLED === "true") {
+    if (!hostedMetaProject(env) || !metaIdPattern.test(env.META_APP_ID ?? "")) return null;
+    const database = hostedDatabase("managed", env);
+    return database ? { kind: "managed", synthetic: false, database } : null;
+  }
+  const kind = env.META_M42_MODE;
+  if (!hostedMetaProject(env, env.META_M42_PROJECT_HOST ?? "") || env.META_M42_ENABLE_INGRESS !== "true" ||
+      (kind !== "hosted-synthetic" && kind !== "official-test")) return null;
+  const database = hostedDatabase(kind, env);
+  if (!database) return null;
   const assignment = configuredAssignment(env);
   const { META_APP_ID: appId = "", META_M42_TEST_RECIPIENT: recipient = "" } = env;
   const bsuid = env.META_M42_TEST_BSUID || undefined;
@@ -110,6 +135,10 @@ export function metaProfile(env = process.env): MetaProfile | null {
 
 export function metaIdentity(profile: MetaProfile, sender?: Sender) {
   if (profile.kind === "local") return syntheticIdentity(sender);
+  if (profile.kind === "managed") {
+    if (sender?.phone) return e164Digits.test(sender.phone) ? `phone:${sender.phone}` : null;
+    return sender?.bsuid && /^[a-zA-Z0-9_.:-]{1,128}$/.test(sender.bsuid) ? `bsuid:${sender.bsuid}` : null;
+  }
   // Hosted testing accepts only the explicitly pinned participant.
   if (sender?.phone) return sender.phone === profile.binding?.recipient ? `phone:${sender.phone}` : null;
   return sender?.bsuid && sender.bsuid === profile.binding?.bsuid ? `bsuid:${sender.bsuid}` : null;
@@ -123,7 +152,13 @@ export function activeMeta(connection: WhatsAppConnection | null, profile: MetaP
   metaAssignment: number; metaPhoneNumberId: string; metaWabaId: string;
 } {
   if (!connection || connection.provider !== "META" || connection.status !== "CONNECTED" ||
-      connection.metaSynthetic !== profile.synthetic || !connection.metaAssignment) return false;
+      connection.metaSynthetic !== profile.synthetic || !connection.metaAssignment ||
+      !connection.metaWabaId || !connection.metaPhoneNumberId) return false;
+  if (profile.kind === "managed") {
+    return connection.metaManaged && Boolean(connection.verifiedPhone && connection.metaCredentialRef) &&
+      (!connection.metaCredentialExpiresAt || connection.metaCredentialExpiresAt.getTime() > Date.now());
+  }
+  if (connection.metaManaged) return false;
   if (profile.kind === "local") return Boolean(connection.metaWabaId?.startsWith("900") && connection.metaPhoneNumberId?.startsWith("920"));
   const binding = profile.binding;
   return Boolean(binding && binding.tenantId === connection.tenantId && binding.connectionId === connection.id &&

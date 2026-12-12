@@ -4,7 +4,9 @@ import { metaProfile } from "./profile";
 import { metaTopic, metaWakeSecret, signedMetaWake, wakeMessage } from "./queue-policy";
 
 export function metaProcessingEnabled() {
-  return process.env.META_M42_ENABLE_PROCESSING === "true";
+  return process.env.META_MANAGED_INGRESS_ENABLED === "true"
+    ? process.env.META_MANAGED_PROCESSING_ENABLED === "true"
+    : process.env.META_M42_ENABLE_PROCESSING === "true";
 }
 
 export async function publishMetaWake(delaySeconds = 0) {

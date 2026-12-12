@@ -1,4 +1,4 @@
-import { whatsappErrorResponse } from "@/lib/whatsapp/http";
+import { assertWhatsAppMutationOrigin, whatsappErrorResponse } from "@/lib/whatsapp/http";
 import { getApiInboxActor, getConversation, InboxError } from "@/lib/whatsapp/conversations";
 import { createOrder } from "@/lib/commerce/service";
 import type { CreateOrderInput } from "@/lib/commerce/types";
@@ -11,7 +11,10 @@ export async function POST(request: Request, { params }: Context) {
     const actor = await getApiInboxActor(request);
     const { id } = await params;
     const conversation = await getConversation(actor, id);
-    if (conversation.provider === "META") throw new InboxError("Checkout Meta está en modo simulado", 409);
+    if (conversation.provider === "META") {
+      assertWhatsAppMutationOrigin(request);
+      if (!conversation.metaCheckout) throw new InboxError("El pedido manual requiere una conversación Meta oficial activa", 409);
+    }
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
     const key = request.headers.get("idempotency-key") ?? undefined;
     const order = await createOrder(actor, (body ?? {}) as CreateOrderInput, key, { conversationId: id });

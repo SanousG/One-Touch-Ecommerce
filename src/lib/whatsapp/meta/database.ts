@@ -47,5 +47,6 @@ export function metaTransaction<T>(action: (tx: Prisma.TransactionClient) => Pro
 export function metaScope(profile: MetaProfile) {
   const binding = profile.binding;
   return Prisma.sql`c.provider = 'META' AND c."metaSynthetic" = ${profile.synthetic}
+    AND c."metaManaged" = ${profile.kind === "managed"}
     ${binding ? Prisma.sql`AND c.id = ${binding.connectionId} AND c."tenantId" = ${binding.tenantId}` : Prisma.empty}`;
 }

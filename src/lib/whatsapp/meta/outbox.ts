@@ -4,10 +4,12 @@ import type { OutboundMessage, Prisma } from "@prisma/client";
 import { prepareMetaDecision, resolveMetaReply, type MetaDraft } from "../../flows/meta-preview";
 import { normalizeDiagram } from "../../flows/validation";
 import { metaScope, metaTransaction, verifyMetaDatabase } from "./database";
-import { checkSendWindow, localGraph, officialGraph } from "./graph";
+import { checkSendWindow, localGraph, managedGraph, officialGraph } from "./graph";
 import type { GraphResult } from "./graph-result";
 import { metaMessage, type ApprovedMetaTemplate } from "./messages";
 import { activeMeta, metaIdentity, metaProfile, operationIdPattern, type MetaProfile } from "./profile";
+import { managedCredential } from "./managed-credentials";
+import { managedGraphSettings, verifyManagedTemplate } from "./managed-graph";
 
 export type MetaPlan = {
   assignment: number;
@@ -42,11 +44,12 @@ type Prepare = { operationId: string; tenantId: string; conversationId: string }
 );
 
 /** Called by the operator with a verified tenant; Graph input cannot select it. */
-export async function prepareMetaOutbound(input: Prepare) {
+export async function prepareMetaOutbound(input: Prepare, managed?: { ref: string; template?: ApprovedMetaTemplate }) {
   const profile = metaProfile();
   const official = profile?.kind === "official-test" ? officialGraph(input.operationId) : null;
   if (!profile || !operationIdPattern.test(input.operationId) ||
       (profile.kind === "official-test" && (!official || input.text !== undefined)) ||
+      (profile.kind === "managed" && (!managed || !managedSendEnabled(profile))) ||
       (input.useApprovedTemplate && !official?.template)) {
     throw new Error("Operación Meta no autorizada");
   }
@@ -70,6 +73,7 @@ export async function prepareMetaOutbound(input: Prepare) {
     });
     const connection = scope && await lockConnection(tx, scope.connectionId, input.tenantId, profile);
     if (!connection) throw new Error("Conexión Meta no habilitada para el negocio");
+    if (managed && connection.metaCredentialRef !== managed.ref) throw new Error("La autorización Meta cambió");
     await tx.$queryRaw`SELECT id FROM "conversations" WHERE id = ${input.conversationId} FOR UPDATE`;
     const conversation = await tx.conversation.findFirst({
       where: { id: input.conversationId, tenantId: input.tenantId, status: { not: "RESOLVED" } },
@@ -78,7 +82,7 @@ export async function prepareMetaOutbound(input: Prepare) {
     const recipient = conversation?.contact.phone;
     if (!conversation || conversation.connectionId !== connection.id || conversation.contact.tenantId !== input.tenantId ||
         conversation.contact.connectionId !== connection.id || !recipient || !metaIdentity(profile, { phone: recipient }) ||
-        conversation.contact.externalId !== `phone:${recipient}`) throw new Error("Destinatario sintético no válido");
+        conversation.contact.externalId !== `phone:${recipient}`) throw new Error("Destinatario Meta no válido");
     const unresolved = await tx.outboundMessage.findFirst({
       where: { conversationId: conversation.id, status: { in: ["PENDING", "SENDING", "UNCONFIRMED"] } },
     });
@@ -94,7 +98,7 @@ export async function prepareMetaOutbound(input: Prepare) {
     const draft: MetaDraft | undefined = input.text !== undefined ? { type: "text", body: input.text }
       : node && (input.useApprovedTemplate && configuredDraft?.type !== "template" ? official?.template : configuredDraft);
     if (!draft) throw new Error("El bloque no contiene un mensaje Meta");
-    metaMessage(draft, official?.template);
+    metaMessage(draft, managed?.template ?? official?.template);
     const decisionScope = {
       tenantId: input.tenantId, connectionId: connection.id, participant: conversation.contact.externalId,
       assignmentId: String(connection.metaAssignment), contextWamid: "pending",
@@ -189,6 +193,57 @@ export async function sendOfficialMetaOutbound(operationId: string) {
   return dispatchMeta(operationId, profile, transport.ref, transport.send, transport.template);
 }
 
+export function managedSendEnabled(profile: MetaProfile | null) {
+  return profile?.kind === "managed" && process.env.META_MANAGED_PROCESSING_ENABLED === "true" &&
+    process.env.META_MANAGED_SEND_ENABLED === "true" && Boolean(managedGraphSettings());
+}
+
+export async function sendManagedMetaOutbound(input: Prepare) {
+  const profile = metaProfile();
+  const settings = managedGraphSettings();
+  if (!profile || !managedSendEnabled(profile) || !settings || !operationIdPattern.test(input.operationId)) {
+    throw new Error("Envío Meta no autorizado");
+  }
+  const scope = await metaTransaction(async tx => {
+    await verifyMetaDatabase(tx, profile);
+    const chat = await tx.conversation.findFirst({
+      where: { id: input.conversationId, tenantId: input.tenantId, status: { not: "RESOLVED" } },
+      include: { connection: true, contact: true },
+    });
+    if (!chat || !activeMeta(chat.connection, profile) || chat.contact.tenantId !== input.tenantId ||
+        chat.contact.connectionId !== chat.connectionId || !chat.contact.phone ||
+        chat.contact.externalId !== `phone:${chat.contact.phone}`) return null;
+    const credential = managedCredential(chat.connection);
+    if (!credential) return null;
+    const version = input.flowVersionId && await tx.salesFlowVersion.findFirst({
+      where: { id: input.flowVersionId, tenantId: input.tenantId, flow: { tenantId: input.tenantId } },
+      select: { nodes: true, edges: true },
+    });
+    const node = version && normalizeDiagram(version).nodes.find(node => node.id === input.messageNode && node.type === "MESSAGE");
+    return { connection: chat.connection, recipient: chat.contact.phone, credential, draft: node ? node.config.metaDraft : undefined };
+  });
+  if (!scope) throw new Error("Conexión Meta no habilitada para este destinatario");
+  const { connection, recipient, credential, draft } = scope;
+  const template = draft?.type === "template"
+    ? await verifyManagedTemplate(connection.metaWabaId, credential.token, draft, settings) : undefined;
+  const row = await prepareMetaOutbound(input, { ref: credential.ref, template });
+  const send = managedGraph(settings, credential.token, connection.metaPhoneNumberId, recipient, template);
+  const status = await dispatchMeta(row.id, profile, credential.ref, send, template, input.tenantId);
+  return { operationId: row.id, status };
+}
+
+/** Called under the connection's exclusive lock, following the sender's lock order. */
+export async function cancelPendingManagedSends(tx: Prisma.TransactionClient, connection: { id: string; tenantId: string }) {
+  const rows = await tx.outboundMessage.updateManyAndReturn({
+    where: { connectionId: connection.id, tenantId: connection.tenantId, status: "PENDING" },
+    data: { status: "FAILED", lastError: "META_AUTHORIZATION_CHANGED" }, select: { conversationMessageId: true },
+  });
+  if (rows.length) await tx.conversationMessage.updateMany({
+    where: { tenantId: connection.tenantId, connectionId: connection.id, id: { in: rows.map(row => row.conversationMessageId) } },
+    data: { status: "FAILED" },
+  });
+}
+
 /** From the shared inbox; accepts only synthetic connections and never calls Graph. */
 export async function simulateMetaOutbound(input: Prepare) {
   const profile = metaProfile();
@@ -203,11 +258,12 @@ export async function simulateMetaOutbound(input: Prepare) {
 async function dispatchMeta(
   operationId: string, profile: MetaProfile, credentialRef: string, send: ReturnType<typeof localGraph>,
   approvedTemplate?: ApprovedMetaTemplate,
+  tenantId?: string,
 ) {
   const claim = await metaTransaction(async tx => {
     await verifyMetaDatabase(tx, profile);
     const pending = await tx.outboundMessage.findUnique({ where: { id: operationId } });
-    if (!pending || pending.status !== "PENDING" || !readPlan(pending)) return null;
+    if (!pending || (tenantId && pending.tenantId !== tenantId) || pending.status !== "PENDING" || !readPlan(pending)) return null;
     const binding = await lockConnection(tx, pending.connectionId, pending.tenantId, profile);
     const row = await lockOutbound(tx, pending.id);
     const plan = row && readPlan(row);
@@ -250,7 +306,7 @@ async function dispatchMeta(
     return metaTransaction(async tx => {
       await verifyMetaDatabase(tx, profile);
       const row = await tx.outboundMessage.findFirst({
-        where: { id: operationId, ...(binding ? { tenantId: binding.tenantId, connectionId: binding.connectionId } : {}) },
+        where: { id: operationId, tenantId: binding?.tenantId ?? tenantId, ...(binding ? { connectionId: binding.connectionId } : {}) },
         select: { status: true },
       });
       return row?.status ?? null;

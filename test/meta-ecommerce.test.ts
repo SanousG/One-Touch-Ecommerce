@@ -250,7 +250,7 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
     await stopApp(app);
     app = await startApp({ ...officialEnv, META_REGISTRATION_ENABLED: "true" });
     try {
-      assert.deepEqual((await providers()).map(({ kind, available }) => [kind, available]), [["WASENDER", true], ["META", true]]);
+      assert.deepEqual((await providers()).map(({ kind, available }) => [kind, available]), [["META", true], ["WASENDER", true]]);
       assert.equal((await providers(cookieB)).find(item => item.kind === "META")?.available, false);
       assert.equal((await create("")).status, 401);
       assert.equal((await create(operator)).status, 403);
@@ -295,6 +295,41 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
       assert.equal(await db.order.count({ where: scope }), 0);
       assert.equal(await db.paymentVoucher.count({ where: scope }), 0);
       assert.equal(await db.stockReservation.count({ where: scope }), 0);
+    } finally {
+      await stopApp(app);
+      app = await startApp();
+    }
+  });
+
+  await t.test("Alta habitual por sesión: Meta primero para dos tenants, Wasender como alternativa", async () => {
+    await stopApp(app);
+    app = await startApp({ META_MANAGED_ONBOARDING_ENABLED: "true", META_REGISTRATION_ENABLED: "false" });
+    try {
+      const operator = await login(a.tenantId, "OPERATOR");
+      const payload = { provider: "META", name: `Managed ${suffix}`, wabaId: `110${suffix}`, phoneNumberId: `120${suffix}` };
+      assert.equal((await admin("whatsapp/connections", operator, "POST", payload)).status, 403);
+      assert.equal((await admin("whatsapp/connections", "", "POST", payload)).status, 401);
+      const otherOrigin = await fetch(`${origin}/api/admin/whatsapp/connections`, {
+        method: "POST", headers: { cookie: cookieA, origin: "https://other.example.invalid", "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(otherOrigin.status, 403);
+      for (const cookie of [cookieA, cookieB]) {
+        const providers = await result<{ kind: string; available: boolean }[]>(admin("whatsapp/providers", cookie), "providers");
+        assert.deepEqual(providers.map(({ kind, available }) => [kind, available]), [["META", true], ["WASENDER", true]]);
+        const response = await admin("whatsapp/connections", cookie, "POST", payload);
+        assert.equal(response.status, 201);
+        const raw = await response.text();
+        assert.doesNotMatch(raw, /credentials|metaCredentialRef/);
+        const { connection } = JSON.parse(raw) as { connection: ConnectionDTO };
+        assert.equal(connection.status, "PENDING");
+        assert.equal(connection.metaManaged, true);
+        assert.equal(connection.metaPhoneNumberId, null);
+        assert.equal(connection.isPrimary, false);
+        assert.equal((await admin(`whatsapp/connections/${connection.id}/primary`, cookie, "POST")).status, 409);
+        const other = cookie === cookieA ? cookieB : cookieA;
+        assert.equal((await admin(`whatsapp/connections/${connection.id}/disconnect`, other, "POST")).status, 404);
+      }
     } finally {
       await stopApp(app);
       app = await startApp();

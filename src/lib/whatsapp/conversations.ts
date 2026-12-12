@@ -11,6 +11,7 @@ import { convertAudioToOgg } from "./audio-conversion";
 import { readStoredImage } from "../storage/product-images";
 import { sanitizePayload } from "./providers/wasender/webhook";
 import { activeMeta, metaProfile } from "./meta/profile";
+import { managedSendEnabled } from "./meta/outbox";
 import type { NormalizedMessage } from "./types";
 
 export class InboxError extends Error {
@@ -26,6 +27,8 @@ export type ConversationDTO = {
   connectionId: string;
   connectionStatus: string;
   metaSimulation: boolean;
+  metaSending: boolean;
+  metaCheckout: boolean;
   contactName: string;
   contactPhone: string | null;
   contactLid: string | null;
@@ -97,13 +100,17 @@ const inboxInclude = { contact: true, connection: true } as const;
 
 function toDTO(row: Prisma.ConversationGetPayload<{ include: typeof inboxInclude }>): ConversationDTO {
   const profile = row.connection.provider === "META" ? metaProfile() : null;
+  const active = Boolean(profile && activeMeta(row.connection, profile));
+  const metaCheckout = active && profile?.kind === "managed" && Boolean(row.contact.phone);
   return {
     id: row.id,
     provider: row.connection.provider,
     connectionId: row.connectionId,
     connectionStatus: row.connection.status,
-    metaSimulation: !!profile?.synthetic && activeMeta(row.connection, profile) &&
+    metaSimulation: !!profile?.synthetic && active &&
       row.connection.metaCredentialRef === "synthetic" && !!row.contact.phone,
+    metaSending: metaCheckout && managedSendEnabled(profile),
+    metaCheckout,
     contactName: contactLabel(row.contact),
     contactPhone: row.contact.phone,
     contactLid: row.contact.lid,

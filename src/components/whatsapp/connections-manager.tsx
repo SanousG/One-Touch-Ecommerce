@@ -2,7 +2,6 @@
 
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Icon } from "@/components/ui/icon";
 import { inputClass } from "@/components/catalog/products-view";
 import type { ConnectionDTO } from "@/lib/whatsapp/service";
 
@@ -238,21 +237,16 @@ export function ConnectionsManager({
           <h1 className="text-2xl font-semibold tracking-tight">Integración de WhatsApp</h1>
           <p className="mt-1 text-xs text-muted">Cada conexión mantiene su proveedor y su historial.</p>
         </div>
-        {canEdit && !hasWasender ? (
-          <button type="button" onClick={() => setShowQrForm(true)} className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white">
-            <Icon name="plus" size={17} /> Conectar con QR
-          </button>
-        ) : null}
-        {canRegisterMeta ? <button type="button" onClick={() => setShowMetaForm(value => !value)}
-          className="rounded-lg border border-primary px-4 py-2 text-sm font-semibold text-primary">Registrar Meta</button> : null}
+        {canEdit ? <button type="button" disabled={!canRegisterMeta || busy}
+          onClick={() => setShowMetaForm(value => !value)}
+          className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Conectar con Meta</button> : null}
       </div>
       {canRegisterMeta && showMetaForm ? <form onSubmit={submitMeta} className="space-y-3 rounded-xl border border-border bg-surface p-4">
-        <p className="text-xs text-muted">Use los IDs autorizados para este negocio. Las credenciales de Meta se configuran en el servidor.</p>
-        <p className="text-xs text-muted">Registrada significa que los IDs se guardaron. La conexión queda pendiente de verificación hasta confirmar el número oficial. Guardar no activa la recepción ni el envío de mensajes.</p>
+        <p className="text-xs text-muted">Ingrese los IDs del negocio. La solicitud queda pendiente hasta verificar el número y su autorización. No comparta tokens ni secretos.</p>
         <label className="block text-xs">Nombre<input name="name" required maxLength={80} className={inputClass} /></label>
         <label className="block text-xs">WABA ID<input name="wabaId" required pattern="[0-9]{1,32}" className={inputClass} /></label>
         <label className="block text-xs">Phone Number ID<input name="phoneNumberId" required pattern="[0-9]{1,32}" className={inputClass} /></label>
-        <button type="submit" disabled={busy} className="rounded-lg bg-primary px-4 py-2 text-sm text-white">Guardar conexión Meta</button>
+        <button type="submit" disabled={busy} className="rounded-lg bg-primary px-4 py-2 text-sm text-white">Solicitar conexión Meta</button>
       </form> : null}
 
       <section className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -262,14 +256,19 @@ export function ConnectionsManager({
               <p className="text-sm font-semibold">{provider.label}</p>
               <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${provider.available ? "bg-emerald-50 text-emerald-700" : "bg-surface-soft text-muted"}`}>
                 {provider.kind === "META"
-                  ? (provider.available ? "Disponible para registro" : "Registro no habilitado")
-                  : (provider.available ? "Disponible" : "Próximamente")}
+                  ? "Recomendado"
+                  : "Alternativo"}
               </span>
             </div>
             <p className="mt-2 text-xs text-muted">
-              {provider.kind === "WASENDER" ? "Vinculación por QR y envío de texto, imagen o documento."
-                : "Registro de WABA y Phone Number ID. La operación de Meta se habilita por separado."}
+              {provider.kind === "WASENDER" ? "Vinculación por QR durante la transición."
+                : provider.available ? "Disponible para iniciar la conexión oficial." : "Registro no habilitado."}
             </p>
+            {provider.kind === "WASENDER" && canEdit && !hasWasender ? (
+              <button type="button" onClick={() => setShowQrForm(true)} className="mt-3 rounded-lg border border-border px-3 py-1.5 text-xs">
+                Conectar WasenderAPI por QR
+              </button>
+            ) : null}
           </div>
         ))}
       </section>
@@ -297,7 +296,8 @@ export function ConnectionsManager({
                   </div>
                   <p className="text-xs text-muted">
                     {connection.providerLabel} · {connection.provider === "META"
-                      ? `WABA ${connection.metaWabaId ?? "—"} · Phone Number ID ${connection.metaPhoneNumberId ?? "—"}`
+                      ? connection.metaManaged && !connection.metaWabaId ? `Solicitud: ${connection.id}`
+                        : `WABA ${connection.metaWabaId ?? "-"} · Phone Number ID ${connection.metaPhoneNumberId ?? "-"}`
                       : `esperado: ${connection.expectedPhone ?? "—"} · verificado: ${connection.verifiedPhone ?? "—"}`}
                   </p>
                   <p className={`mt-1 text-xs font-medium ${isConnected(connection) ? "text-emerald-700" : "text-amber-700"}`}>
@@ -312,10 +312,16 @@ export function ConnectionsManager({
                         Ver QR
                       </button>
                     ) : null}
-                    {connection.provider === "WASENDER" || (connection.available && connection.status !== "CONNECTED" &&
-                      (connection.metaSynthetic || connection.verifiedPhone)) ? (
+                    {!connection.isPrimary && isConnected(connection) && (connection.provider === "WASENDER" || connection.metaManaged) ? (
+                      <button type="button" disabled={busy} onClick={() => call(`/api/admin/whatsapp/connections/${connection.id}/primary`, "POST")}
+                        className="rounded-lg border border-primary px-3 py-1.5 text-xs font-semibold text-primary">Usar como principal</button>
+                    ) : null}
+                    {connection.provider === "WASENDER" || (connection.metaManaged && connection.status === "DISCONNECTED") ||
+                      (!connection.metaManaged && connection.available && connection.status !== "CONNECTED" &&
+                        (connection.metaSynthetic || connection.verifiedPhone)) ? (
                       <button type="button" disabled={busy} onClick={() => call(`/api/admin/whatsapp/connections/${connection.id}/verify`, "POST")} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
-                        {connection.provider === "META" ? (connection.status === "PENDING" ? "Verificar" : "Reactivar") : "Guardar y verificar"}
+                        {connection.metaManaged ? "Solicitar reconexión" : connection.provider === "META"
+                          ? (connection.status === "PENDING" ? "Verificar" : "Reactivar") : "Guardar y verificar"}
                       </button>
                     ) : null}
                     <button type="button" disabled={busy || connection.status === "DISCONNECTED"} onClick={() => call(`/api/admin/whatsapp/connections/${connection.id}/disconnect`, "POST")} className="rounded-lg border border-border px-3 py-2 text-xs disabled:opacity-50">

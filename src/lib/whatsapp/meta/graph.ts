@@ -4,14 +4,17 @@ import { classifyGraphResult, type GraphResult } from "./graph-result";
 import { metaMessage, type ApprovedMetaTemplate } from "./messages";
 import { isSyntheticSecret, localMetaEnabled, metaProfile, metaWamid, operationIdPattern, syntheticPhone } from "./profile";
 import { readWebBytes } from "./security";
+import { appSecretProof, graphOrigin, managedGraphSettings } from "./managed-graph";
 
 type GraphInput = { phoneNumberId: string; recipient: string; draft: unknown; operationId: string };
 
-function graphPost(origin: URL, version: string, token: string, timeoutMs: number, synthetic: boolean, template?: ApprovedMetaTemplate) {
+function graphPost(origin: URL, version: string, token: string, timeoutMs: number, synthetic: boolean, template?: ApprovedMetaTemplate, proof?: string) {
   return async (input: GraphInput): Promise<GraphResult> => {
     const message = metaMessage(input.draft, template);
     try {
-      const response = await fetch(new URL(`/${version}/${input.phoneNumberId}/messages`, origin), {
+      const url = new URL(`/${version}/${input.phoneNumberId}/messages`, origin);
+      if (proof) url.searchParams.set("appsecret_proof", proof);
+      const response = await fetch(url, {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(timeoutMs),
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         body: JSON.stringify({
@@ -28,6 +31,15 @@ function graphPost(origin: URL, version: string, token: string, timeoutMs: numbe
       return { state: "unconfirmed" };
     }
   };
+}
+
+export function managedGraph(
+  settings: NonNullable<ReturnType<typeof managedGraphSettings>>,
+  token: string, phoneNumberId: string, recipient: string, template?: ApprovedMetaTemplate,
+) {
+  const post = graphPost(graphOrigin, settings.version, token, 4000, false, template, appSecretProof(settings.appSecret, token));
+  return (input: GraphInput): Promise<GraphResult> => input.phoneNumberId === phoneNumberId && input.recipient === recipient
+    ? post(input) : Promise.resolve({ state: "unauthorized" });
 }
 
 export function localGraph(endpoint: string, token: string, timeoutMs = 4000) {

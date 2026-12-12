@@ -18,7 +18,7 @@ export default async function ConfiguracionPage() {
     listConnections(catalogActor),
   ]);
   const primary = connections.find(connection => connection.isPrimary) ??
-    connections.find(connection => connection.provider === "WASENDER") ?? connections[0] ?? null;
+    connections.find(connection => connection.status === "CONNECTED") ?? connections[0] ?? null;
   const connection = primary
     ? {
         status: primary.provider === "META" && primary.status === "CONNECTED" && !primary.metaSynthetic && !primary.verifiedPhone

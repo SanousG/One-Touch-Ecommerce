@@ -26,7 +26,7 @@ type Props = {
   detail: ConversationDetailDTO | null;
   connection: { hasConfiguredConnection: boolean; status: string; verified: boolean };
   connections: Array<{ id: string; name: string; providerLabel: string }>;
-  metaMessages: Array<{ flowVersionId: string; messageNode: string; label: string }>;
+  metaMessages: Array<{ flowVersionId: string; messageNode: string; label: string; template: boolean }>;
   templates: TemplateOption[];
   users: Array<{ id: string; name: string }>;
 };
@@ -350,10 +350,11 @@ export function InboxView({ conversations, detail: serverDetail, connection, con
     }
   }
 
-  async function simulateMeta(event: React.FormEvent<HTMLFormElement>) {
+  async function submitMetaMessage(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!detail?.metaSimulation || sendingRef.current) return;
-    const selected = metaMessages.find(message => `${message.flowVersionId}/${message.messageNode}` === metaSelection);
+    if ((!detail?.metaSimulation && !detail?.metaSending) || sendingRef.current) return;
+    const selected = metaMessages.find(message => (!message.template || detail.metaSending) &&
+      `${message.flowVersionId}/${message.messageNode}` === metaSelection);
     const content = selected ? { flowVersionId: selected.flowVersionId, messageNode: selected.messageNode } : { text: draft.trim() };
     const fingerprint = JSON.stringify([detail.id, content]);
     const operationId = metaRetry.current?.fingerprint === fingerprint ? metaRetry.current.operationId : crypto.randomUUID();
@@ -365,14 +366,14 @@ export function InboxView({ conversations, detail: serverDetail, connection, con
     try {
       const response = await fetch(`/api/admin/conversations/${detail.id}/messages`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "meta-simulation", operationId, ...content }),
+        body: JSON.stringify({ mode: detail.metaSending ? "meta-send" : "meta-simulation", operationId, ...content }),
       });
       const data = (await response.json()) as { status?: string; error?: string };
-      if (!response.ok) { setError(data.error ?? "No se pudo simular el envío"); return; }
+      if (!response.ok) { setError(data.error ?? "No se pudo completar la operación Meta"); return; }
       if (data.status === "ACCEPTED") {
-        setStatus("Mensaje simulado registrado.");
+        setStatus(detail.metaSending ? "Mensaje aceptado por Meta. La entrega se confirma por separado." : "Mensaje simulado registrado.");
       } else {
-        setError(`Resultado de simulación: ${data.status ?? "sin confirmar"}.`);
+        setError(`Resultado Meta: ${data.status ?? "sin confirmar"}.`);
       }
       metaRetry.current = null;
       setDraft("");
@@ -544,20 +545,24 @@ export function InboxView({ conversations, detail: serverDetail, connection, con
               </div>
 
               {detail.provider === "META" ? (
-                detail.metaSimulation && detail.status !== "RESOLVED" ? (
-                  <form onSubmit={simulateMeta} className="space-y-2 border-t border-border bg-surface p-3">
-                    <p className="text-xs text-muted">Simulación Meta. No se envía a WhatsApp.</p>
-                    {metaMessages.length > 0 ? <select aria-label="Bloque Meta guardado" value={metaSelection}
+                (detail.metaSimulation || detail.metaSending) && detail.status !== "RESOLVED" ? (
+                  <form onSubmit={submitMetaMessage} className="space-y-2 border-t border-border bg-surface p-3">
+                    <p className="text-xs text-muted">{detail.metaSending
+                      ? "Envío oficial Meta. Fuera de 24 horas solo se admiten plantillas aprobadas."
+                      : "Simulación Meta. No se envía a WhatsApp."}</p>
+                    {metaMessages.some(item => !item.template || detail.metaSending) ? <select aria-label="Bloque Meta guardado" value={metaSelection}
                       onChange={event => setMetaSelection(event.target.value)} className={inputClass}>
                       <option value="">Escribir texto</option>
-                      {metaMessages.map(item => {
+                      {metaMessages.filter(item => !item.template || detail.metaSending).map(item => {
                         const id = `${item.flowVersionId}/${item.messageNode}`;
                         return <option key={id} value={id}>{item.label}</option>;
                       })}
                     </select> : null}
-                    {!metaSelection ? <textarea aria-label="Texto Meta simulado" required maxLength={4096}
+                    {!metaSelection ? <textarea aria-label="Texto Meta" required maxLength={4096}
                       value={draft} onChange={event => setDraft(event.target.value)} className={inputClass} /> : null}
-                    <button type="submit" disabled={busy} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white">Simular envío</button>
+                    <button type="submit" disabled={busy} className="rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white">
+                      {detail.metaSending ? "Enviar por Meta" : "Simular envío"}
+                    </button>
                   </form>
                 ) : <p className="border-t border-border bg-surface p-3 text-xs text-muted">Envío Meta deshabilitado para esta conversación.</p>
               ) : <div className="border-t border-border bg-surface p-3">
@@ -716,12 +721,12 @@ export function InboxView({ conversations, detail: serverDetail, connection, con
                   {users.map((user) => <option key={user.id} value={user.id}>{user.name}</option>)}
                 </select>
               </div>
-              {detail.provider === "WASENDER" && products.length > 0 ? (
+              {(detail.provider === "WASENDER" || detail.metaCheckout) && products.length > 0 ? (
                 <button type="button" onClick={() => setShowOrder((value) => !value)} className="mt-4 w-full rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white">
                   Crear pedido manual
                 </button>
               ) : null}
-              {detail.provider === "WASENDER" && showOrder ? <OrderPrefill conversationId={detail.id} products={products} phone={detail.contactPhone ?? ""} name={detail.contactName} onDone={() => { setShowOrder(false); router.refresh(); }} /> : null}
+              {(detail.provider === "WASENDER" || detail.metaCheckout) && showOrder ? <OrderPrefill conversationId={detail.id} products={products} phone={detail.contactPhone ?? ""} name={detail.contactName} onDone={() => { setShowOrder(false); router.refresh(); }} /> : null}
             </>
           )}
         </aside>

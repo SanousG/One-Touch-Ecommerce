@@ -2,6 +2,11 @@ import { ForbiddenError, UnauthorizedError } from "../auth/guards";
 import { InboxError } from "./conversations";
 import { WhatsAppError } from "./service";
 
+export function assertWhatsAppMutationOrigin(request: Request) {
+  const origin = request.headers.get("origin");
+  if (origin !== null && origin !== new URL(process.env.BETTER_AUTH_URL || request.url).origin) throw new ForbiddenError();
+}
+
 export function whatsappErrorResponse(error: unknown): Response {
   if (error instanceof UnauthorizedError) return Response.json({ error: "Debe iniciar sesión" }, { status: 401 });
   if (error instanceof ForbiddenError) return Response.json({ error: "Sin permisos para esta operación" }, { status: 403 });

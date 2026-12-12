@@ -801,6 +801,8 @@ model WhatsAppConnection {
   metaAssignment     Int?
   metaCredentialRef  String?
   metaSynthetic      Boolean                  @default(false)
+  metaManaged        Boolean                  @default(false)
+  metaCredentialExpiresAt DateTime?
 
   @@unique([tenantId, name])
   @@index([tenantId, isPrimary])

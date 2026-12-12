@@ -1,6 +1,7 @@
 import "server-only";
 import { Prisma } from "@prisma/client";
 import { getPrisma } from "../db/prisma";
+import { activeMeta, metaProfile } from "../whatsapp/meta/profile";
 
 export class StoreError extends Error {
   constructor(message: string, public status = 400) {
@@ -76,8 +77,15 @@ function priceLabel(variants: StoreVariantDTO[]): { priceFrom: string | null; pr
   };
 }
 
-/** El número público es el de la conexión activa; el campo del tenant es solo respaldo. */
+/** Meta dirige la tienda solo si el propietario la eligió y el ingreso está habilitado. */
 export async function resolveStoreWhatsappPhone(tenantId: string, fallback: string | null): Promise<string | null> {
+  const profile = metaProfile();
+  if (profile?.kind === "managed") {
+    const primary = await getPrisma().whatsAppConnection.findFirst({
+      where: { tenantId, provider: "META", metaManaged: true, isPrimary: true, status: "CONNECTED" },
+    });
+    if (activeMeta(primary, profile)) return primary.verifiedPhone;
+  }
   const connection = await getPrisma().whatsAppConnection.findFirst({
     where: { tenantId, status: "CONNECTED", provider: "WASENDER" },
     orderBy: [{ isPrimary: "desc" }, { createdAt: "desc" }],

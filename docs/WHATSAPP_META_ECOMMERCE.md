@@ -1,5 +1,7 @@
 # WhatsApp Meta en One Touch Ecommerce
 
+Para el alta habitual por negocio, seguir [Meta comercial](WHATSAPP_META_MANAGED.md). Los pasos y las variables `META_M42_TEST_*` de este documento pertenecen al piloto aislado.
+
 El candidato usa las conexiones, contactos, conversaciones, mensajes y flujos del Ecommerce. Wasender conserva su QR, callback y trabajador actuales. Configuración → WhatsApp permite a un `OWNER` registrar Meta cuando el alta está habilitada para su negocio. La bandeja permite elegir una conexión; en una conexión sintética puede simular texto o un bloque del borrador guardado. El editor admite texto, hasta tres botones, listas y nombre/idioma de una plantilla oficial sin parámetros. La plantilla solo sale si coincide con la aprobada y fijada en el servidor.
 
 Meta queda apagado por defecto. `BUY_NOW` registra la transición al bloque Checkout existente y el simulador permite recorrer el bloque sin cobros, pedidos ni reservas. `MORE_INFO` pasa al bloque configurado, con una vista previa en el historial cuando el destino es texto Meta. `HUMAN_AGENT` puede pasar a atención humana. Los flujos Meta se guardan como borradores: el motor publicado de Wasender no ejecuta bloques Meta y la bandeja de una conexión oficial no abre el envío general. La primera operación oficial la realiza el operador autorizado, con un solo UUID por autorización.
