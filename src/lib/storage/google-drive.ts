@@ -1,4 +1,5 @@
 import "server-only";
+import { assertCommercialRuntime } from "../deployment";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
@@ -27,6 +28,7 @@ function driveConfig() {
 }
 
 async function accessToken(): Promise<string> {
+  assertCommercialRuntime();
   if (cachedToken && cachedToken.expiresAt > Date.now() + 60_000) return cachedToken.value;
   const { clientId, clientSecret, refreshToken } = driveConfig();
   const response = await fetch(TOKEN_URL, {

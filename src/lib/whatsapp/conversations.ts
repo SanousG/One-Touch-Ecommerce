@@ -1,7 +1,7 @@
 import "server-only";
 import { createHash } from "node:crypto";
 import { Prisma, type WhatsAppConnection } from "@prisma/client";
-import { assertInboxManager } from "../auth/permissions";
+import { assertInboxManager, canManageOrders } from "../auth/permissions";
 import { getPrisma } from "../db/prisma";
 import { getApiCatalogContext, requireCatalogContext } from "../catalog/service";
 import type { CatalogActor } from "../catalog/service";
@@ -12,6 +12,7 @@ import { readStoredImage } from "../storage/product-images";
 import { sanitizePayload } from "./providers/wasender/webhook";
 import { activeMeta, metaProfile } from "./meta/profile";
 import { managedSendEnabled } from "./meta/outbox";
+import { metaManualOrderBlock } from "./order-conversation";
 import type { NormalizedMessage } from "./types";
 
 export class InboxError extends Error {
@@ -57,6 +58,7 @@ export type MessageDTO = {
 };
 
 export type ConversationDetailDTO = ConversationDTO & {
+  manualOrderBlock: string | null;
   messages: MessageDTO[];
   events: Array<{ id: string; type: string; description: string; createdAt: string }>;
   orders: Array<{ id: string; orderNumber: number; total: string; paymentStatus: string; fulfillmentStatus: string }>;
@@ -126,11 +128,14 @@ function toDTO(row: Prisma.ConversationGetPayload<{ include: typeof inboxInclude
 }
 
 export async function listConversations(actor: CatalogActor, status?: string, q?: string, connectionId?: string): Promise<ConversationDTO[]> {
-  const where: Prisma.ConversationWhereInput = { tenantId: actor.tenantId };
+  const where: Prisma.ConversationWhereInput = {
+    tenantId: actor.tenantId, connection: { tenantId: actor.tenantId }, contact: { tenantId: actor.tenantId },
+  };
   if (connectionId) where.connectionId = connectionId;
   if (status && ["PENDING", "HUMAN", "RESOLVED"].includes(status)) where.status = status as never;
   if (q) {
     where.contact = {
+      tenantId: actor.tenantId,
       OR: [
         { displayName: { contains: q, mode: "insensitive" } },
         { phone: { contains: q, mode: "insensitive" } },
@@ -144,15 +149,15 @@ export async function listConversations(actor: CatalogActor, status?: string, q?
     orderBy: { lastMessageAt: "desc" },
     take: 100,
   });
-  return rows.map(toDTO);
+  return rows.filter(row => row.contact.connectionId === row.connectionId).map(toDTO);
 }
 
 async function ownedConversation(actor: CatalogActor, id: string) {
   const row = await getPrisma().conversation.findFirst({
-    where: { id, tenantId: actor.tenantId },
+    where: { id, tenantId: actor.tenantId, connection: { tenantId: actor.tenantId }, contact: { tenantId: actor.tenantId } },
     include: inboxInclude,
   });
-  if (!row) throw new InboxError("Conversación no encontrada", 404);
+  if (!row || row.contact.connectionId !== row.connectionId) throw new InboxError("Conversación no encontrada", 404);
   return row;
 }
 
@@ -177,6 +182,8 @@ export async function getConversation(actor: CatalogActor, id: string): Promise<
   ]);
   return {
     ...toDTO(row),
+    manualOrderBlock: !canManageOrders(actor.role) ? "No tiene permiso para crear pedidos." :
+      row.connection.provider === "META" ? metaManualOrderBlock(row.connection, row.contact.phone) : null,
     messages: messages.map((message) => ({
       id: message.id,
       direction: message.direction,

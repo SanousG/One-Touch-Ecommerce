@@ -1,9 +1,10 @@
 import "server-only";
 import type { WhatsAppConnection } from "@prisma/client";
 import type { Sender } from "./events";
+import { restrictedDeployment } from "../../deployment";
 
 export function localMetaEnabled(env = process.env) {
-  if (env.META_M4_MODE !== "synthetic" || env.VERCEL !== undefined || env.RENDER !== undefined) return false;
+  if (restrictedDeployment(env) || env.META_M4_MODE !== "synthetic" || env.VERCEL !== undefined || env.RENDER !== undefined) return false;
   try {
     const db = new URL(env.DATABASE_URL ?? "");
     return /^postgres(?:ql)?:$/.test(db.protocol) && db.hostname === "127.0.0.1" &&
@@ -54,7 +55,7 @@ export function syntheticMetaIds(wabaId: string, phoneNumberId: string) {
 
 /** The authenticated Ecommerce can reserve a pinned assignment while operations are off. */
 export function metaRegistrationProfile(tenantId: string, env = process.env) {
-  if (env.META_REGISTRATION_ENABLED !== "true") return null;
+  if (restrictedDeployment(env) || env.META_REGISTRATION_ENABLED !== "true") return null;
   if (localMetaEnabled(env)) return { synthetic: true, binding: null };
   if (env.VERCEL !== undefined && (env.VERCEL !== "1" || env.VERCEL_ENV !== "production")) return null;
   const binding = configuredAssignment(env);
@@ -66,12 +67,13 @@ export function metaRegistrationProfile(tenantId: string, env = process.env) {
 }
 
 export function hostedMetaProject(env = process.env, host = env.META_PROJECT_HOST || env.META_M42_PROJECT_HOST) {
-  return env.VERCEL === "1" && env.VERCEL_ENV === "production" &&
+  return !restrictedDeployment(env) && env.VERCEL === "1" && env.VERCEL_ENV === "production" &&
     env.VERCEL_PROJECT_PRODUCTION_URL === host &&
     /^(?:ventas\.onetouch\.com\.pe|one-touch-ecommerce(?:-[a-z0-9-]+)?\.vercel\.app)$/.test(host ?? "");
 }
 
 export function managedOnboardingEnabled(env = process.env) {
+  if (restrictedDeployment(env)) return false;
   if (env.VERCEL === "1") return env.VERCEL_ENV === "production" && env.META_MANAGED_ONBOARDING_ENABLED !== "false";
   return env.VERCEL === undefined && env.META_MANAGED_ONBOARDING_ENABLED === "true" &&
     (env.NODE_ENV !== "production" || localMetaEnabled(env));

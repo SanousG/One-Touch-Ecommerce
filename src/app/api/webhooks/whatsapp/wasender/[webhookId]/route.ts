@@ -1,5 +1,6 @@
 import { getConnectionByWebhookId, getConnectionCredentials, getConnectionProvider } from "@/lib/whatsapp/connection-access";
 import { ingestWebhook } from "@/lib/whatsapp/conversations";
+import { restrictedDeployment } from "@/lib/deployment";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -8,6 +9,7 @@ type Context = { params: Promise<{ webhookId: string }> };
 
 /** Endpoint público del proveedor. El tenant se resuelve desde el webhookId opaco. */
 export async function POST(request: Request, { params }: Context) {
+  if (restrictedDeployment()) return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
   const { webhookId } = await params;
   const connection = await getConnectionByWebhookId(webhookId);
   if (connection?.provider === "META") return Response.json({ error: "Webhook no encontrado" }, { status: 404 });

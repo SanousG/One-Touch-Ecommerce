@@ -1,10 +1,12 @@
 import "server-only";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { assertCommercialRuntime } from "../deployment";
 import { downloadFromDrive, driveFileId, isDriveKey, uploadToDrive } from "../storage/google-drive";
 
 /** Directorio privado (volumen Docker) donde se guardan las fotos de la bandeja. */
 function baseDir(): string {
+  assertCommercialRuntime();
   return (process.env.WHATSAPP_MEDIA_DIR || "/app/storage/whatsapp-media").replace(/\/+$/, "");
 }
 

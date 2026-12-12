@@ -74,7 +74,7 @@ export async function prepareMetaOutbound(input: Prepare, managed?: { ref: strin
     const connection = scope && await lockConnection(tx, scope.connectionId, input.tenantId, profile);
     if (!connection) throw new Error("Conexión Meta no habilitada para el negocio");
     if (managed && connection.metaCredentialRef !== managed.ref) throw new Error("La autorización Meta cambió");
-    await tx.$queryRaw`SELECT id FROM "conversations" WHERE id = ${input.conversationId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM "conversations" WHERE id = ${input.conversationId} AND "tenantId" = ${input.tenantId} FOR UPDATE`;
     const conversation = await tx.conversation.findFirst({
       where: { id: input.conversationId, tenantId: input.tenantId, status: { not: "RESOLVED" } },
       include: { contact: true },
@@ -84,7 +84,10 @@ export async function prepareMetaOutbound(input: Prepare, managed?: { ref: strin
         conversation.contact.connectionId !== connection.id || !recipient || !metaIdentity(profile, { phone: recipient }) ||
         conversation.contact.externalId !== `phone:${recipient}`) throw new Error("Destinatario Meta no válido");
     const unresolved = await tx.outboundMessage.findFirst({
-      where: { conversationId: conversation.id, status: { in: ["PENDING", "SENDING", "UNCONFIRMED"] } },
+      where: {
+        tenantId: input.tenantId, connectionId: connection.id, conversationId: conversation.id,
+        status: { in: ["PENDING", "SENDING", "UNCONFIRMED"] },
+      },
     });
     if (unresolved) throw new Error("Reconcilie la operación Meta anterior");
 
@@ -207,7 +210,10 @@ export async function sendManagedMetaOutbound(input: Prepare) {
   const scope = await metaTransaction(async tx => {
     await verifyMetaDatabase(tx, profile);
     const chat = await tx.conversation.findFirst({
-      where: { id: input.conversationId, tenantId: input.tenantId, status: { not: "RESOLVED" } },
+      where: {
+        id: input.conversationId, tenantId: input.tenantId, status: { not: "RESOLVED" },
+        connection: { tenantId: input.tenantId }, contact: { tenantId: input.tenantId },
+      },
       include: { connection: true, contact: true },
     });
     if (!chat || !activeMeta(chat.connection, profile) || chat.contact.tenantId !== input.tenantId ||

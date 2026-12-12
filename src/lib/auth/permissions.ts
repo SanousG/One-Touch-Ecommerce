@@ -33,6 +33,10 @@ export function assertFlowPublisher(role: string) {
 }
 
 /** Operaciones comerciales: OWNER y OPERATOR crean/listan; OWNER ajusta stock y verifica pagos. */
+export function canManageOrders(role: string) {
+  return CATALOG_MANAGE_ROLES.some(allowed => allowed === role);
+}
+
 export function assertOrderManager(role: string) {
   return assertRole({ role }, CATALOG_MANAGE_ROLES);
 }

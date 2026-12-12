@@ -1,6 +1,7 @@
 import "server-only";
 import { Prisma } from "@prisma/client";
 import { getPrisma } from "../db/prisma";
+import { assertCommercialRuntime } from "../deployment";
 import type { CatalogActor } from "../catalog/service";
 import { sendMessage } from "../whatsapp/conversations";
 
@@ -56,6 +57,7 @@ export async function interpretFlowDecision(input: {
   question: string;
   options: Array<{ id: string; label: string }>;
 }): Promise<{ optionId: string | null; clarification: string | null }> {
+  assertCommercialRuntime();
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   const message = input.message.trim();
   const options = input.options.filter((option) => option.id !== "fallback" && option.label.trim());
@@ -142,6 +144,7 @@ export async function extractCheckoutData(input: {
   paymentMethods: string[];
   requestedField?: string | null;
 }): Promise<CheckoutExtraction> {
+  assertCommercialRuntime();
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey || !input.message.trim()) return input.current;
   const response = await fetch(OPENAI_RESPONSES_URL, {
@@ -222,6 +225,7 @@ export async function routeInboundToPublishedFlow(input: {
   conversationId: string;
   body: string;
 }): Promise<{ selected: boolean; productId?: string }> {
+  assertCommercialRuntime();
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey || !input.body.trim()) return { selected: false };
 
@@ -343,6 +347,7 @@ export async function runOpenAIBot(input: {
   tenantId: string;
   conversationId: string;
 }): Promise<{ handled: boolean; reason?: string }> {
+  assertCommercialRuntime();
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) return { handled: false, reason: "not_configured" };
 

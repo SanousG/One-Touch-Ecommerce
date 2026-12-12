@@ -6,6 +6,7 @@ import Link from "next/link";
 import { Icon } from "@/components/ui/icon";
 import { inputClass } from "@/components/catalog/products-view";
 import type { ConversationDTO, ConversationDetailDTO } from "@/lib/whatsapp/conversations";
+import { MetaManualOrder } from "./meta-manual-order";
 
 type ContextProduct = { sku: string; variantId: string; productName: string; variantName: string; price: string };
 
@@ -721,12 +722,17 @@ export function InboxView({ conversations, detail: serverDetail, connection, con
                   {users.map((user) => <option key={user.id} value={user.id}>{user.name}</option>)}
                 </select>
               </div>
-              {(detail.provider === "WASENDER" || detail.metaCheckout) && products.length > 0 ? (
+              {detail.provider === "META" && (detail.manualOrderBlock
+                ? <p className="mt-4 text-xs text-muted">{detail.manualOrderBlock}</p>
+                : <MetaManualOrder key={detail.id} conversationId={detail.id} name={detail.contactName}
+                    phone={detail.contactPhone ?? ""} suggestedIds={products.map(product => product.variantId)}
+                    onDone={() => router.refresh()} />)}
+              {detail.provider === "WASENDER" && products.length > 0 ? (
                 <button type="button" onClick={() => setShowOrder((value) => !value)} className="mt-4 w-full rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-white">
                   Crear pedido manual
                 </button>
               ) : null}
-              {(detail.provider === "WASENDER" || detail.metaCheckout) && showOrder ? <OrderPrefill conversationId={detail.id} products={products} phone={detail.contactPhone ?? ""} name={detail.contactName} onDone={() => { setShowOrder(false); router.refresh(); }} /> : null}
+              {detail.provider === "WASENDER" && showOrder ? <OrderPrefill conversationId={detail.id} products={products} phone={detail.contactPhone ?? ""} name={detail.contactName} onDone={() => { setShowOrder(false); router.refresh(); }} /> : null}
             </>
           )}
         </aside>

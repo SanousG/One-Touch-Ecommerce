@@ -8,6 +8,7 @@ const vendored = /\/next\/dist\/compiled\/cross-spawn(?:\/|$)/;
 const installed = "node_modules/next/dist/compiled/cross-spawn/index.js";
 const nextDir = process.env.META_ARTIFACT_NEXT_DIR ?? ".next";
 const normalize = path => path.replaceAll("\\", "/");
+const dotenv = path => /^\.env(?:$|\.(?!example$))/i.test(normalize(path).split("/").at(-1));
 const json = path => JSON.parse(readFileSync(path, "utf8"));
 const files = dir => readdirSync(dir, { recursive: true, withFileTypes: true })
   .filter(entry => !entry.isDirectory()).map(entry => normalize(join(entry.parentPath, entry.name)));
@@ -15,6 +16,7 @@ const files = dir => readdirSync(dir, { recursive: true, withFileTypes: true })
 test("Next: la copia instalada se audita, pero el standalone y todas las trazas quedan libres de ella", () => {
   const sources = files(join(nextDir, "server")).filter(path => path.endsWith(".nft.json"));
   const traces = [...sources, join(nextDir, "next-server.js.nft.json"), join(nextDir, "next-minimal-server.js.nft.json")];
+  assert.deepEqual(traces.flatMap(path => json(path).files.filter(dotenv).map(file => [path, file])), []);
   const leaked = traces.flatMap(path => json(path).files.filter(file => vendored.test(normalize(file)))
     .map(file => [path, file]));
   const shipped = files(join(nextDir, "standalone"));
@@ -26,7 +28,7 @@ test("Next: la copia instalada se audita, pero el standalone y todas las trazas 
   assert(sources.some(path => path.endsWith("/api/webhooks/meta/whatsapp/route.js.nft.json")));
   assert.deepEqual(leaked, []);
   assert.deepEqual(shipped.filter(path => vendored.test(path)), []);
-  assert.deepEqual(shipped.filter(path => /^\.env(?:\.local|\.production(?:\.local)?|)$/i.test(path.split("/").at(-1))), []);
+  assert.deepEqual(shipped.filter(dotenv), []);
 });
 
 test("Functions Meta: Node 26, límites de 30 s y un solo trigger Queue sin horarios activos", () => {

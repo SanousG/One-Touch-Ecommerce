@@ -2,6 +2,7 @@ import "server-only";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 import { betterAuth } from "better-auth";
 import { getPrisma } from "../db/prisma";
+import { assertCommercialRuntime } from "../deployment";
 
 function createAuthInstance() {
   const secret = process.env.BETTER_AUTH_SECRET;
@@ -59,6 +60,7 @@ let cachedAuth: ReturnType<typeof createAuthInstance> | null = null;
  * El secreto se exige en el primer uso en tiempo de ejecución.
  */
 export function getAuth() {
+  assertCommercialRuntime();
   if (!cachedAuth) {
     cachedAuth = createAuthInstance();
   }

@@ -1,5 +1,6 @@
 import "server-only";
 import { get } from "node:https";
+import { assertCommercialRuntime, restrictedDeployment } from "../../deployment";
 import { asObject } from "./events";
 import { e164Digits, metaIdPattern } from "./profile";
 import { hmac } from "./security";
@@ -13,6 +14,7 @@ const permissions = ["whatsapp_business_management", "whatsapp_business_messagin
 export class MetaVerificationError extends Error {}
 
 export function managedGraphSettings(env = process.env) {
+  if (restrictedDeployment(env)) return null;
   const { META_APP_ID: appId = "", META_APP_SECRET: appSecret = "", META_GRAPH_VERSION: version = "" } = env;
   return metaIdPattern.test(appId) && /^[a-f0-9]{32}$/i.test(appSecret) && graphVersionPattern.test(version)
     ? { appId, appSecret, version } : null;
@@ -23,6 +25,7 @@ type GraphRead = (url: URL, token: string) => Promise<unknown>;
 // debug_token requires the input token in the query. Bypass Next fetch logging,
 // do not follow redirects, and never surface transport errors or response bodies.
 const graphRead: GraphRead = (url, token) => new Promise((resolve, reject) => {
+  assertCommercialRuntime();
   const fail = () => reject(new MetaVerificationError("Meta no devolvió una respuesta verificable"));
   const request = get(url, {
     headers: { authorization: `Bearer ${token}` },

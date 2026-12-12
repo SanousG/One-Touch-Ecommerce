@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { assertCommercialRuntime } from "../deployment";
 import { deleteFromDrive, downloadFromDrive, driveFileId, isDriveKey, uploadToDrive } from "./google-drive";
 
 export class ImageValidationError extends Error {
@@ -27,6 +28,7 @@ const ALLOWED = new Map([
 ]);
 
 function baseDir(): string {
+  assertCommercialRuntime();
   return process.env.PRODUCT_UPLOAD_DIR ?? "/app/storage/product-images";
 }
 

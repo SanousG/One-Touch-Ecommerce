@@ -1,4 +1,5 @@
 import type { ConnectionCredentials } from "../../types";
+import { restrictedDeployment } from "../../../deployment";
 
 const DEFAULT_BASE = "https://www.wasenderapi.com";
 const TIMEOUT_MS = 15_000;
@@ -11,6 +12,7 @@ export class WasenderError extends Error {
 }
 
 function baseUrl() {
+  if (restrictedDeployment()) throw new WasenderError("Wasender no disponible en este entorno", 403, false);
   return (process.env.WASENDER_API_BASE_URL || DEFAULT_BASE).replace(/\/+$/, "");
 }
 
@@ -19,10 +21,11 @@ export async function wasenderRequest(
   path: string,
   init: RequestInit = {},
 ): Promise<unknown> {
+  const url = `${baseUrl()}${path}`;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const response = await fetch(`${baseUrl()}${path}`, {
+    const response = await fetch(url, {
       ...init,
       signal: controller.signal,
       headers: {
@@ -55,6 +58,7 @@ export async function wasenderRequest(
 
 /** Petición de administración de sesiones: usa el PAT de cuenta, no la API key de sesión. */
 export async function wasenderAdminRequest(path: string, init: RequestInit = {}): Promise<unknown> {
+  const url = `${baseUrl()}${path}`;
   const token = (process.env.WASENDER_PERSONAL_ACCESS_TOKEN || "").trim();
   if (!token) {
     throw new WasenderError("Falta WASENDER_PERSONAL_ACCESS_TOKEN para crear sesiones", 500, false);
@@ -62,7 +66,7 @@ export async function wasenderAdminRequest(path: string, init: RequestInit = {})
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const response = await fetch(`${baseUrl()}${path}`, {
+    const response = await fetch(url, {
       ...init,
       signal: controller.signal,
       headers: {

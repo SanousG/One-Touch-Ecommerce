@@ -238,17 +238,30 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
   await drainMeta();
   assert.equal(await db.conversationEvent.count({ where: { conversationId: chatA.id, description: { startsWith: "CHECKOUT_SIMULATED" } } }), 1);
   assert.equal(await db.order.count(), 0);
-  assert.equal((await getConversation(a, chatA.id)).metaCheckout, true);
+  const detail = await getConversation(a, chatA.id);
+  assert.equal(detail.metaCheckout, true);
+  assert.equal(detail.manualOrderBlock, null);
+  assert.equal(detail.context.products, undefined);
   const product = await db.product.create({
     data: { tenantId: a.tenantId, name: "Producto", slug: randomUUID(), status: "ACTIVE" },
   });
   const variant = await db.productVariant.create({
     data: { tenantId: a.tenantId, productId: product.id, name: "Unidad", sku: randomUUID(), price: 10, stockPhysical: 5 },
   });
-  const purchase = { customerName: "Fixture", customerPhone: sender, deliveryMode: "PICKUP" as const,
+  const purchase = { customerName: "Fixture", customerPhone: "15555550999", deliveryMode: "PICKUP" as const,
     paymentMethod: "CASH_ON_DELIVERY" as const, items: [{ variantId: variant.id, quantity: 1 }] };
-  await assert.rejects(createOrder(b, purchase, randomUUID(), { conversationId: chatA.id }));
-  const manual = await createOrder(a, purchase, randomUUID(), { conversationId: chatA.id });
+  const context = { conversationId: chatA.id, metaManual: true as const };
+  const orderKey = randomUUID();
+  await assert.rejects(createOrder(b, purchase, orderKey, context), /Conversación no encontrada/);
+  await assert.rejects(createOrder(b, purchase, randomUUID(), { ...context, conversationId: chatB.id }), /catálogo del negocio/);
+  const [manual, replay] = await Promise.all([
+    createOrder(a, purchase, orderKey, context),
+    createOrder(a, purchase, orderKey, context),
+  ]);
+  assert.equal(replay.id, manual.id);
+  assert.equal(manual.customerPhone, sender);
+  assert.equal(manual.total, "10.00");
+  assert.equal((await db.productVariant.findUniqueOrThrow({ where: { id: variant.id } })).stockReserved, 1);
   assert.equal((await db.order.findUniqueOrThrow({ where: { id: manual.id } })).conversationId, chatA.id);
 
   simulateTimeout = true;
@@ -265,6 +278,7 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
 
   const disconnected = await disconnectConnection(a, pendingA.id);
   assert.equal(disconnected.isPrimary, false);
+  await assert.rejects(createOrder(a, purchase, randomUUID(), context), /verificada y activa/);
   const revoked = await db.whatsAppConnection.findUniqueOrThrow({ where: { id: pendingA.id } });
   assert.equal(managedCredential(revoked), null);
   assert.equal((await verifyConnection(a, pendingA.id)).status, "PENDING");

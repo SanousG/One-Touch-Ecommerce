@@ -28,6 +28,15 @@ export type MovementDTO = {
 
 export type OrderLineInput = { variantId: string; quantity: number };
 
+export type ManualOrderVariant = {
+  variantId: string;
+  productName: string;
+  variantName: string;
+  sku: string;
+  price: string;
+  available: number;
+};
+
 export type CreateOrderInput = {
   customerName: string;
   customerFirstName?: string | null;

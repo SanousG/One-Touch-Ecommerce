@@ -1,4 +1,5 @@
 import type { MessageStatus, WhatsAppConnectionStatus } from "@prisma/client";
+import { assertCommercialRuntime } from "../../../deployment";
 import type {
   ConnectionCredentials,
   NormalizedEvent,
@@ -76,6 +77,7 @@ async function send(credentials: ConnectionCredentials, payload: Record<string, 
 
 /** Descarga el archivo desencriptado y valida que sea una imagen razonable. */
 async function fetchDecryptedBytes(url: string, fallbackMime?: string | null): Promise<{ bytes: Buffer; mimeType: string }> {
+  assertCommercialRuntime();
   const response = await fetch(url, { cache: "no-store" });
   if (!response.ok) throw new WasenderError(`No se pudo descargar el archivo desencriptado (HTTP ${response.status})`, 502, true);
   let mimeType = (response.headers.get("content-type") || "application/octet-stream").split(";")[0].trim();

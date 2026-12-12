@@ -1,6 +1,7 @@
 import "server-only";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
+import { assertCommercialRuntime } from "../deployment";
 
 const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient };
 
@@ -9,6 +10,7 @@ const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient };
  * módulo. Así la imagen puede compilarse sin credenciales de base de datos.
  */
 export function getPrisma(): PrismaClient {
+  assertCommercialRuntime();
   if (globalForPrisma.prisma) return globalForPrisma.prisma;
 
   const connectionString = process.env.DATABASE_URL;

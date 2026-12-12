@@ -1,4 +1,5 @@
 import "server-only";
+import { assertCommercialRuntime } from "../../deployment";
 import { metaTemplateLanguage, metaTemplateName } from "../../flows/meta-preview";
 import { classifyGraphResult, type GraphResult } from "./graph-result";
 import { metaMessage, type ApprovedMetaTemplate } from "./messages";
@@ -10,6 +11,7 @@ type GraphInput = { phoneNumberId: string; recipient: string; draft: unknown; op
 
 function graphPost(origin: URL, version: string, token: string, timeoutMs: number, synthetic: boolean, template?: ApprovedMetaTemplate, proof?: string) {
   return async (input: GraphInput): Promise<GraphResult> => {
+    assertCommercialRuntime();
     const message = metaMessage(input.draft, template);
     try {
       const url = new URL(`/${version}/${input.phoneNumberId}/messages`, origin);

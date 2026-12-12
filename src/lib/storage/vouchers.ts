@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { assertCommercialRuntime } from "../deployment";
 import { deleteFromDrive, downloadFromDrive, driveFileId, isDriveKey, uploadToDrive } from "./google-drive";
 
 export class VoucherValidationError extends Error {
@@ -28,6 +29,7 @@ const ALLOWED = new Map([
 ]);
 
 function baseDir() {
+  assertCommercialRuntime();
   return process.env.VOUCHER_UPLOAD_DIR ?? "/app/storage/payment-vouchers";
 }
 

@@ -9,11 +9,14 @@ import {
 } from "../auth/permissions";
 import { getPrisma } from "../db/prisma";
 import { getApiCatalogContext, requireCatalogContext } from "../catalog/service";
+import { findOrderConversation, metaManualOrderBlock } from "../whatsapp/order-conversation";
+import { operationIdPattern } from "../whatsapp/meta/profile";
 import type {
   Actor,
   AttentionItemDTO,
   CreateOrderInput,
   InventoryRowDTO,
+  ManualOrderVariant,
   MovementDTO,
   OrderDTO,
 } from "./types";
@@ -284,13 +287,39 @@ export async function listOrders(actor: Actor): Promise<OrderDTO[]> {
   return rows.map(toOrderDTO);
 }
 
+function metaOrderProduct(tenantId: string) {
+  return { tenantId, status: { not: "ARCHIVED" as const } };
+}
+
+export async function listMetaOrderVariants(actor: Actor): Promise<ManualOrderVariant[]> {
+  assertOrderManager(actor.role);
+  const variants = await getPrisma().productVariant.findMany({
+    where: { tenantId: actor.tenantId, isActive: true, product: metaOrderProduct(actor.tenantId) },
+    include: { product: { select: { name: true } } },
+    orderBy: [{ product: { name: "asc" } }, { name: "asc" }, { id: "asc" }],
+  });
+  return variants.map(variant => ({
+    variantId: variant.id,
+    productName: variant.product.name,
+    variantName: variant.name,
+    sku: variant.sku,
+    price: variant.price.toFixed(2),
+    available: Math.max(0, variant.stockPhysical - variant.stockReserved),
+  }));
+}
+
 export async function createOrder(
   actor: Actor,
   input: CreateOrderInput,
   idempotencyKey?: string,
-  context?: { conversationId?: string; origin?: "MANUAL" | "CHATBOT"; reserveStock?: boolean },
+  context?: { conversationId?: string; origin?: "MANUAL" | "CHATBOT"; reserveStock?: boolean; metaManual?: true },
 ): Promise<OrderDTO> {
   assertOrderManager(actor.role);
+  const metaConversationId = context?.metaManual ? context.conversationId : undefined;
+  if (context?.metaManual && (!metaConversationId || !operationIdPattern.test(idempotencyKey ?? ""))) {
+    throw new CommerceError("El pedido Meta requiere una conversación y una clave de idempotencia válida");
+  }
+  const orderKey = metaConversationId ? `meta-manual:${metaConversationId}:${idempotencyKey}` : idempotencyKey;
   if (!Array.isArray(input.items) || input.items.length === 0) throw new CommerceError("El pedido necesita al menos un producto", 400);
   if (input.items.length > 30) throw new CommerceError("Máximo 30 líneas por pedido", 400);
 
@@ -306,7 +335,7 @@ export async function createOrder(
     throw new CommerceError("No repetir variantes; ajuste la cantidad", 400);
   }
 
-  if (context?.conversationId) {
+  if (context?.conversationId && !metaConversationId) {
     const conversation = await getPrisma().conversation.findFirst({
       where: { id: context.conversationId, tenantId: actor.tenantId },
       select: { id: true },
@@ -315,7 +344,7 @@ export async function createOrder(
   }
 
   const customerName = cleanText(input.customerName, "Nombre del cliente", 120, true)!;
-  const customerPhone = cleanText(input.customerPhone, "WhatsApp del cliente", 40, true)!;
+  const submittedPhone = metaConversationId ? null : cleanText(input.customerPhone, "WhatsApp del cliente", 40, true);
   const deliveryMode = input.deliveryMode === "PICKUP" ? "PICKUP" : "LOCAL";
   const paymentMethod = input.paymentMethod === "TRANSFER" ? "TRANSFER" : "CASH_ON_DELIVERY";
   const requiresAdvance = input.requiresAdvance === true;
@@ -323,20 +352,49 @@ export async function createOrder(
   const shippingCost = decimal(input.shippingCost ?? 0, "Costo de envío");
   const shippingKnown = input.shippingKnown !== false;
 
-  if (idempotencyKey) {
+  if (orderKey && !metaConversationId) {
     const existing = await getPrisma().order.findUnique({
-      where: { tenantId_idempotencyKey: { tenantId: actor.tenantId, idempotencyKey } },
+      where: { tenantId_idempotencyKey: { tenantId: actor.tenantId, idempotencyKey: orderKey } },
       include: orderInclude,
     });
     if (existing) return toOrderDTO(existing);
   }
 
   const orderId = await getPrisma().$transaction(async (tx) => {
+    let customerPhone = submittedPhone;
+    if (metaConversationId && orderKey) {
+      // Serializa reintentos sin depender de la sesión del pooler ni reservar dos veces.
+      await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${`${actor.tenantId}:${orderKey}`}, 0))`;
+      const existing = await tx.order.findUnique({
+        where: { tenantId_idempotencyKey: { tenantId: actor.tenantId, idempotencyKey: orderKey } },
+        select: { id: true, conversationId: true },
+      });
+      if (existing) {
+        if (existing.conversationId !== metaConversationId) throw new CommerceConflictError("La clave ya está en uso");
+        return existing.id;
+      }
+      // Bloquea la conexión mientras se valida y registra, frente a desconexión o rotación.
+      await tx.$queryRaw`
+        SELECT w.id FROM whatsapp_connections w JOIN conversations c
+          ON c."connectionId" = w.id AND c."tenantId" = w."tenantId"
+        WHERE c.id = ${metaConversationId} AND c."tenantId" = ${actor.tenantId} FOR SHARE OF w
+      `;
+      const conversation = await findOrderConversation(tx, actor.tenantId, metaConversationId);
+      if (!conversation) throw new CommerceNotFoundError("Conversación no encontrada");
+      const blocked = metaManualOrderBlock(conversation.connection, conversation.contact.phone);
+      if (blocked) throw new CommerceConflictError(blocked);
+      customerPhone = conversation.contact.phone;
+    }
+    if (!customerPhone) throw new CommerceError("El pedido requiere el teléfono del cliente");
+
     const variants = await tx.productVariant.findMany({
-      where: { id: { in: normalized.map((item) => item.variantId) }, tenantId: actor.tenantId },
-      include: { product: { select: { name: true, status: true, storeVisible: true } } },
+      where: {
+        id: { in: normalized.map((item) => item.variantId) }, tenantId: actor.tenantId,
+        product: metaConversationId ? metaOrderProduct(actor.tenantId) : { tenantId: actor.tenantId },
+      },
+      include: { product: { select: { name: true } } },
     });
-    if (variants.length !== normalized.length) throw new CommerceError("Alguna variante no pertenece al negocio", 400);
+    if (variants.length !== normalized.length) throw new CommerceError("Alguna variante no está disponible en el catálogo del negocio", 400);
     const byId = new Map(variants.map((variant) => [variant.id, variant]));
 
     // Bloquear y validar disponibilidad de TODAS las variantes antes de cualquier reserva.
@@ -346,18 +404,18 @@ export async function createOrder(
       sku: string; quantity: number; unitPrice: Prisma.Decimal; lineTotal: Prisma.Decimal;
     }[] = [];
     for (const item of normalized) {
-      const locked = await tx.$queryRaw<{ id: string; stockPhysical: number; stockReserved: number }[]>`
-        SELECT id, "stockPhysical", "stockReserved" FROM product_variants
+      const locked = await tx.$queryRaw<{ id: string; stockPhysical: number; stockReserved: number; isActive: boolean; price: Prisma.Decimal }[]>`
+        SELECT id, "stockPhysical", "stockReserved", "isActive", price FROM product_variants
         WHERE id = ${item.variantId} AND "tenantId" = ${actor.tenantId} FOR UPDATE
       `;
       const row = locked[0];
       if (!row) throw new CommerceError("Variante no encontrada", 400);
-      if (!byId.get(item.variantId)!.isActive) throw new CommerceError(`La variante ${byId.get(item.variantId)!.sku} está inactiva`, 409);
+      if (!row.isActive) throw new CommerceError(`La variante ${byId.get(item.variantId)!.sku} está inactiva`, 409);
       const available = row.stockPhysical - row.stockReserved;
       if (available < item.quantity) {
         throw new CommerceConflictError(`Stock insuficiente para ${byId.get(item.variantId)!.sku}: disponibles ${available}, solicitadas ${item.quantity}`);
       }
-      const unitPrice = byId.get(item.variantId)!.price;
+      const unitPrice = row.price;
       const lineTotal = unitPrice.mul(item.quantity);
       subtotal = subtotal.add(lineTotal);
       lineData.push({
@@ -403,7 +461,7 @@ export async function createOrder(
         paymentStatus: requiresAdvance ? "ADVANCE_PENDING" : "PENDING",
         fulfillmentStatus: requiresAdvance ? "WAITING_ADVANCE" : "READY_TO_PREPARE",
         notes: cleanText(input.notes, "Notas", 600),
-        idempotencyKey: idempotencyKey ?? null,
+        idempotencyKey: orderKey ?? null,
         conversationId: context?.conversationId ?? null,
       },
     });

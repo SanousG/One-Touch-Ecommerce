@@ -1,4 +1,5 @@
 import "server-only";
+import { assertCommercialRuntime } from "../deployment";
 
 const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
 
@@ -49,6 +50,7 @@ export async function reviewVoucherAutomatically(input: {
     detectedAmount: null,
     detectedReference: null,
   };
+  assertCommercialRuntime();
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) return fallback;
 

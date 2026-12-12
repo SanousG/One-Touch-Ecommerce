@@ -1,4 +1,5 @@
 import "server-only";
+import { assertCommercialRuntime } from "../deployment";
 import type { AIFlowPlan } from "./types";
 
 const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
@@ -84,6 +85,7 @@ export async function generateSalesFlowPlan(input: {
   allowImage: boolean;
   allowVideo: boolean;
 }): Promise<AIFlowPlan> {
+  assertCommercialRuntime();
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) throw new Error("OpenAI no está configurado");
 

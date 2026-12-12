@@ -3,6 +3,7 @@ import { Prisma, PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { databasePoolConfig } from "../../db/pool";
 import { getPrisma } from "../../db/prisma";
+import { assertCommercialRuntime } from "../../deployment";
 import { metaProfile, type MetaProfile } from "./profile";
 
 const globalForMeta = globalThis as typeof globalThis & { metaPrisma?: PrismaClient };
@@ -27,6 +28,7 @@ export async function verifyMetaDatabase(tx: Prisma.TransactionClient, profile: 
 }
 
 export function metaTransaction<T>(action: (tx: Prisma.TransactionClient) => Promise<T>) {
+  assertCommercialRuntime();
   const profile = metaProfile();
   if (!profile) throw new Error("Meta database profile unavailable");
   const hostedUrl = profile.database ? (process.env.META_DATABASE_URL || process.env.DATABASE_URL) : undefined;
