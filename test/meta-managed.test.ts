@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import https from "node:https";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { Readable } from "node:stream";
 import { test } from "node:test";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
@@ -10,11 +15,11 @@ import { getConversation } from "../src/lib/whatsapp/conversations";
 import { managedCredential } from "../src/lib/whatsapp/meta/managed-credentials";
 import { normalize } from "../src/lib/whatsapp/meta/events";
 import { verifyManagedMetaAsset, verifyManagedTemplate } from "../src/lib/whatsapp/meta/managed-graph";
-import { sendManagedMetaOutbound } from "../src/lib/whatsapp/meta/outbox";
-import { managedOnboardingEnabled } from "../src/lib/whatsapp/meta/profile";
+import { lockConnection, sendManagedMetaOutbound } from "../src/lib/whatsapp/meta/outbox";
+import { managedOnboardingEnabled, metaProfile } from "../src/lib/whatsapp/meta/profile";
 import { hmac } from "../src/lib/whatsapp/meta/security";
-import { receiveMeta } from "../src/lib/whatsapp/meta/webhook";
-import { drainMeta } from "../src/lib/whatsapp/meta/worker";
+import { receiveMeta, verifyMeta } from "../src/lib/whatsapp/meta/webhook";
+import { drainMeta, nextMetaWake } from "../src/lib/whatsapp/meta/worker";
 import { approveManagedMeta, createMetaConnection, disconnectConnection, listConnections, selectPrimaryConnection, verifyConnection } from "../src/lib/whatsapp/service";
 
 const settings = { appId: "1000", appSecret: "a".repeat(32), version: "v27.0" };
@@ -24,6 +29,15 @@ const makeAsset = (value: number) => ({
 });
 const assetA = makeAsset(1);
 const assetB = makeAsset(2);
+
+// The driver ships without declarations. Describe only its simple-query API used by this fixture.
+const { Client } = createRequire(import.meta.url)("pg") as {
+  Client: new (config: { connectionString: string }) => {
+    connect(): Promise<void>;
+    end(): Promise<void>;
+    query<Row = Record<string, unknown>>(sql: string, params?: string[]): Promise<{ rows: Row[] }>;
+  };
+};
 
 function graphFixture(asset: typeof assetA, overrides: { valid?: boolean; subscribed?: boolean; status?: string; extraTarget?: string } = {}) {
   return (url: URL, credential: string) => {
@@ -70,14 +84,14 @@ test("verificación Graph sin red: token acotado, pertenencia, suscripción y pl
   await assert.rejects(verifyManagedTemplate(assetA.wabaId, assetA.token, template, settings, readTemplate("Hola {{1}}")));
 });
 
-test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en PostgreSQL aislado", async t => {
+test("Meta comercial bajo ACL/RLS: dos tenants, concurrencia, envío y Checkout manual", async t => {
   const fixture = new URL(process.env.META_MANAGED_TEST_DATABASE_URL ?? "");
   assert.equal(fixture.hostname, "127.0.0.1");
   assert.equal(fixture.pathname, "/postgres");
-  assert.equal(fixture.username, "meta_m4");
+  assert.equal(fixture.username, "postgres");
   assert(fixture.port && Number(fixture.port) >= 49_152);
   assert(!fixture.search && !fixture.hash);
-  const dbRole = "ecommerce_runtime_managed_fixture";
+  const dbRole = "ecommerce_runtime_meta";
   const marker = "f3589546-acc2-4199-a933-ae140b92af30";
   const runtime = new URL(fixture);
   runtime.username = dbRole;
@@ -98,12 +112,36 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
   const previousMetaPrisma = clients.metaPrisma;
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: fixture.href, max: 2 }) });
   clients.prisma = db;
-  await db.$executeRawUnsafe(`CREATE ROLE ${dbRole} LOGIN PASSWORD '${runtimePassword}'`);
-  await db.$executeRawUnsafe(`GRANT USAGE ON SCHEMA public TO ${dbRole}`);
-  await db.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${dbRole}`);
-  await db.$executeRawUnsafe("REVOKE CREATE ON SCHEMA public FROM PUBLIC");
+  const admin = new Client({ connectionString: fixture.href });
+  await admin.connect();
+  assert.equal((await admin.query("SHOW server_version_num")).rows[0].server_version_num, "170012");
+  await admin.query(`
+    DO $$ DECLARE table_name text;
+    BEGIN
+      FOR table_name IN SELECT tablename FROM pg_tables WHERE schemaname = 'public'
+      LOOP EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', table_name); END LOOP;
+    END $$;
+  `);
+  const script = (name: string) => readFileSync(new URL(`../docs/sql/meta-runtime-${name}.sql`, import.meta.url), "utf8");
+  async function rejectsExtraPrivilege(install: string, remove: string) {
+    await admin.query(install);
+    try {
+      await assert.rejects(admin.query(script("provision")), /Unexpected privilege effective/);
+    } finally {
+      await admin.query("ROLLBACK");
+      await admin.query(remove);
+    }
+    assert.equal((await admin.query("SELECT to_regrole($1) AS role", [dbRole])).rows[0].role, null);
+  }
+  await rejectsExtraPrivilege("GRANT SELECT (id) ON public.users TO PUBLIC", "REVOKE SELECT (id) ON public.users FROM PUBLIC");
+  await rejectsExtraPrivilege(
+    "CREATE FUNCTION public.phase221_definer() RETURNS integer LANGUAGE sql SECURITY DEFINER SET search_path TO pg_catalog AS 'SELECT 1'",
+    "DROP FUNCTION public.phase221_definer()",
+  );
+  await admin.query(script("provision"));
+  await db.$executeRawUnsafe(`ALTER ROLE ${dbRole} PASSWORD '${runtimePassword}'`);
   await db.$executeRawUnsafe(`COMMENT ON DATABASE postgres IS 'ecommerce-meta-managed:${marker}'`);
-  const workerDb = new PrismaClient({ adapter: new PrismaPg({ connectionString: runtime.href, max: 1 }) });
+  const workerDb = new PrismaClient({ adapter: new PrismaPg({ connectionString: runtime.href, max: 2 }) });
   clients.metaPrisma = workerDb;
   const tenants: string[] = [];
   const users: string[] = [];
@@ -116,8 +154,10 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
     await db.webhookEvent.deleteMany({ where: { dedupeKey: { in: [...receivedKeys] } } });
     await db.user.deleteMany({ where: { id: { in: users } } });
     await db.tenant.deleteMany({ where: { id: { in: tenants } } });
-    await db.$executeRawUnsafe(`DROP OWNED BY ${dbRole}`);
-    await db.$executeRawUnsafe(`DROP ROLE ${dbRole}`);
+    await admin.query(script("revert"));
+    assert.equal((await admin.query("SELECT count(*)::int AS count FROM pg_roles WHERE rolname = $1", [dbRole])).rows[0].count, 0);
+    await admin.query("COMMENT ON DATABASE postgres IS NULL");
+    await admin.end();
     await db.$disconnect();
   });
 
@@ -136,6 +176,13 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
     data: { tenantId: a.tenantId, name: "Wasender existente", provider: "WASENDER", status: "CONNECTED",
       isPrimary: true, credentials: "unchanged-fixture", webhookId: randomUUID() },
   });
+  for (const [name, number, synthetic] of [["Meta legacy", "9031", false], ["Meta sintético", "92031", true]] as const) {
+    await db.whatsAppConnection.create({
+      data: { tenantId: b.tenantId, name, provider: "META", status: "CONNECTED", metaAssignment: 1,
+        metaWabaId: "90031", metaPhoneNumberId: number, metaSynthetic: synthetic,
+        credentials: "other-profile-fixture", webhookId: randomUUID() },
+    });
+  }
   const start = (actor: typeof a, asset: typeof assetA, name = "Meta independiente") => createMetaConnection(actor, {
     provider: "META", name, wabaId: asset.wabaId, phoneNumberId: asset.phoneNumberId,
   });
@@ -167,17 +214,106 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
     META_MANAGED_PROCESSING_ENABLED: "true", META_MANAGED_SEND_ENABLED: "true",
   });
   delete process.env.META_DATABASE_URL;
+  const profile = metaProfile();
+  assert(profile?.kind === "managed");
+  const raw = new Client({ connectionString: runtime.href });
+  await raw.connect();
+  try {
+    const { rows: [identity] } = await raw.query(`
+      SELECT session_user, current_user, row_security_active('public.whatsapp_connections') AS rls,
+             NOT (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication
+                  OR has_schema_privilege('public','CREATE')) AS limited
+      FROM pg_roles WHERE rolname = current_user`);
+    assert.deepEqual(identity, { session_user: dbRole, current_user: dbRole, rls: true, limited: true });
+    const { rows: readable } = await raw.query<{ relname: string; columns: string[] }>(`
+      SELECT c.relname, array_agg(a.attname::text ORDER BY a.attname) AS columns
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      WHERE n.nspname = 'public' AND c.relkind = 'r' AND has_column_privilege(c.oid,a.attnum,'SELECT')
+      GROUP BY c.relname ORDER BY c.relname`);
+    assert.deepEqual(readable.map(row => row.relname), ["conversation_events", "conversation_messages", "conversations",
+      "outbound_messages", "webhook_events", "whatsapp_connections", "whatsapp_contacts"]);
+    assert.deepEqual(readable.find(row => row.relname === "whatsapp_connections")?.columns.sort(),
+      "id tenantId provider status verifiedPhone metaSynthetic metaManaged metaAssignment metaWabaId metaPhoneNumberId metaCredentialRef metaCredentialExpiresAt"
+        .split(" ").sort());
+    const { rows: grants } = await raw.query<{ relname: string; priv: string; columns: string[] }>(`
+      SELECT c.relname, p.priv, array_agg(a.attname::text ORDER BY a.attname) AS columns
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      CROSS JOIN (VALUES ('INSERT'),('UPDATE'),('REFERENCES')) p(priv)
+      WHERE n.nspname = 'public' AND c.relkind = 'r' AND has_column_privilege(c.oid,a.attnum,p.priv)
+      GROUP BY c.relname,p.priv`);
+    const expected = {
+      "whatsapp_connections UPDATE": "updatedAt",
+      "whatsapp_contacts INSERT": "id tenantId connectionId externalId phone addressingMode createdAt updatedAt",
+      "conversations INSERT": "id tenantId connectionId contactId status mode lastMessageAt unreadCount context createdAt updatedAt",
+      "conversations UPDATE": "status mode lastMessage lastMessageAt unreadCount updatedAt",
+      "conversation_messages INSERT": "id tenantId connectionId conversationId externalId direction kind content media status eventAt createdAt",
+      "conversation_messages UPDATE": "status providerStatus externalId",
+      "conversation_events INSERT": "id tenantId conversationId type description createdAt",
+      "webhook_events INSERT": "id tenantId connectionId provider event dedupeKey payload status error createdAt metaAssignment metaAttempts metaAvailableAt",
+      "webhook_events UPDATE": "metaLeaseUntil metaAttempts metaAvailableAt status error processedAt",
+      "outbound_messages INSERT": "id tenantId connectionId conversationId conversationMessageId to text kind status attempts nextAttemptAt createdAt metaSnapshot updatedAt",
+      "outbound_messages UPDATE": "status attempts nextAttemptAt lastError providerMessageId metaConsumedAt updatedAt",
+    };
+    assert.deepEqual(Object.fromEntries(grants.map(row => [`${row.relname} ${row.priv}`, row.columns.sort().join(" ")])),
+      Object.fromEntries(Object.entries(expected).map(([key, columns]) => [key, columns.split(" ").sort().join(" ")])));
+    for (const statement of [
+      ...["users", "sessions", "products", "product_variants", "stock_reservations", "orders",
+        "sales_flows", "sales_flow_versions", "tenant_memberships", "_prisma_migrations"].map(name => `SELECT * FROM public.${name}`),
+      "DELETE FROM public.whatsapp_connections", "TRUNCATE public.webhook_events",
+      "CREATE TABLE public.meta_forbidden(id int)",
+      "SELECT credentials FROM public.whatsapp_connections",
+      'SELECT "webhookSecretHash" FROM public.whatsapp_connections',
+      "UPDATE public.whatsapp_connections SET credentials = ''",
+      'UPDATE public.whatsapp_connections SET "metaAssignment" = 99',
+      'UPDATE public.whatsapp_contacts SET "tenantId" = \'foreign\'',
+    ]) await assert.rejects(raw.query(statement), { code: "42501" });
+  } finally {
+    await raw.end();
+  }
+  process.env.META_WEBHOOK_VERIFY_TOKEN = "fixture-only-verify-token-for-managed";
+  const challenge = new URL("https://example.invalid/api/webhooks/meta/whatsapp");
+  challenge.search = new URLSearchParams({ "hub.mode": "subscribe", "hub.challenge": "012+ prueba",
+    "hub.verify_token": process.env.META_WEBHOOK_VERIFY_TOKEN }).toString();
+  assert.equal(await (await verifyMeta(new Request(challenge))).text(), "012+ prueba");
   const sent: string[] = [];
+  const sentTypes: string[] = [];
   let simulateTimeout = false;
+  const templateFixture: { duringVerification?: () => Promise<void> } = {};
+  const templateLookup = t.mock.method(https, "get", ((url: URL, options: https.RequestOptions, callback: (response: Readable) => void) => {
+    assert.equal(url.origin, "https://graph.facebook.com");
+    assert.equal(url.pathname, `/v27.0/${assetB.wabaId}/message_templates`);
+    assert.equal(url.searchParams.get("name"), "confirmed");
+    assert.deepEqual(options.headers, { authorization: `Bearer ${assetB.token}` });
+    const request = new EventEmitter();
+    void Promise.resolve().then(async () => {
+      await templateFixture.duringVerification?.();
+      const json = { data: [{ name: "confirmed", language: "es_PE", status: "APPROVED",
+        components: [{ type: "BODY", text: "Hola" }] }] };
+      callback(Object.assign(Readable.from([Buffer.from(JSON.stringify(json))]), { statusCode: 200 }));
+    }).catch(error => request.emit("error", error));
+    return request;
+  }) as unknown as typeof https.get);
+  syncBuiltinESMExports();
+  t.after(() => {
+    templateLookup.mock.restore();
+    syncBuiltinESMExports();
+  });
   t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    assert.equal(url.origin, "https://graph.facebook.com");
+    assert(url.pathname.endsWith("/messages"));
     sent.push(`${url.pathname}:${new Headers(init.headers).get("authorization")}`);
+    sentTypes.push(JSON.parse(String(init.body)).type);
     if (simulateTimeout) throw new DOMException("Fixture timeout", "TimeoutError");
     return Response.json({ messages: [{ id: `wamid.test${sent.length}` }] });
   });
-  const deliver = (asset: typeof assetA, message: Record<string, unknown>, signature?: string, field = "messages") => {
-    const payload = { object: "whatsapp_business_account", entry: [{ id: asset.wabaId, changes: [
-      { field: "messages", value: { metadata: { phone_number_id: asset.phoneNumberId }, [field]: [message] } },
-    ] }] };
+  const entry = (asset: typeof assetA, message: Record<string, unknown>, field = "messages") => ({
+    id: asset.wabaId, changes: [{ field: "messages", value: { metadata: { phone_number_id: asset.phoneNumberId }, [field]: [message] } }],
+  });
+  let wakes = 0;
+  const deliverEntries = (entries: ReturnType<typeof entry>[], signature?: string) => {
+    const payload = { object: "whatsapp_business_account", entry: entries };
     for (const event of normalize(payload)) {
       receivedKeys.add(`meta:${event.dedupe_key}`);
       receivedKeys.add(`meta:quarantine:${event.dedupe_key}`);
@@ -185,15 +321,17 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
     const raw = JSON.stringify(payload);
     return receiveMeta(new Request("https://example.invalid/api/webhooks/meta/whatsapp", {
       method: "POST", body: raw, headers: { "x-hub-signature-256": signature ?? `sha256=${hmac(settings.appSecret, Buffer.from(raw)).toString("hex")}` },
-    }));
+    }), () => { wakes++; });
   };
+  const deliver = (asset: typeof assetA, message: Record<string, unknown>, signature?: string, field = "messages") =>
+    deliverEntries([entry(asset, message, field)], signature);
   const sender = "15555550199";
   const incoming = (id: string) => ({
     id, from: sender, timestamp: String(Math.floor(Date.now() / 1000)), type: "text", text: { body: "Hola" },
   });
   assert.equal((await deliver(assetA, incoming("wamid.pending"))).status, 200);
   assert.equal(await db.conversation.count(), 0);
-  await assert.rejects(sendManagedMetaOutbound({ operationId: randomUUID(), tenantId: a.tenantId, conversationId: "unknown", text: "Pendiente" }));
+  await assert.rejects(sendManagedMetaOutbound(a, { operationId: randomUUID(), tenantId: a.tenantId, conversationId: "unknown", text: "Pendiente" }));
   assert.equal(sent.length, 0);
   const [approvedA, approvedB] = await Promise.all([approve(a, pendingA, assetA), approve(b, pendingB, assetB)]);
   assert.equal(approvedA.verifiedPhone, assetA.number);
@@ -217,15 +355,44 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
   assert.equal(managedCredential({ ...storedB, credentials: storedA.credentials }), null);
 
   assert.equal((await deliver(assetA, incoming("wamid.bad"), `sha256=${"0".repeat(64)}`)).status, 401);
-  await deliver({ ...assetA, wabaId: assetB.wabaId }, incoming("wamid.wrongWaba"));
-  await Promise.all([deliver(assetA, incoming("wamid.inA")), deliver(assetB, incoming("wamid.inB")), deliver(assetA, incoming("wamid.inA"))]);
-  await drainMeta();
+  const mixed = [entry(assetA, incoming("wamid.inA")), entry(assetB, incoming("wamid.inB")),
+    entry({ ...assetA, wabaId: assetB.wabaId }, incoming("wamid.wrongWaba")),
+    entry({ ...assetA, phoneNumberId: "999999" }, incoming("wamid.unknown"))];
+  assert.equal((await deliverEntries(mixed)).status, 200);
+  assert.equal((await deliverEntries(mixed)).status, 200);
+  assert.equal(wakes, 2);
+  assert.equal(await workerDb.webhookEvent.count({ where: { error: "META_QUARANTINED" } }), 0);
+  assert.equal(await db.webhookEvent.count({ where: { error: "META_QUARANTINED" } }), 3);
+  assert.equal(await nextMetaWake(profile), 1);
+  await workerDb.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM public.webhook_events WHERE "connectionId" = ${pendingA.id} FOR UPDATE`;
+    assert.equal(await drainMeta(1), 1);
+    assert.equal(await db.conversation.count({ where: { connectionId: pendingA.id } }), 0);
+    assert.equal(await db.conversation.count({ where: { connectionId: pendingB.id } }), 1);
+  });
+  assert.equal((await Promise.all([drainMeta(), drainMeta()])).reduce((sum, count) => sum + count), 1);
+  assert.equal(await nextMetaWake(profile), null);
   const chatA = await db.conversation.findFirstOrThrow({ where: { connectionId: pendingA.id } });
   const chatB = await db.conversation.findFirstOrThrow({ where: { connectionId: pendingB.id } });
   assert.equal(chatA.tenantId, a.tenantId);
   assert.equal(chatB.tenantId, b.tenantId);
   assert.equal(await db.conversationMessage.count({ where: { direction: "INBOUND" } }), 2);
   await assert.rejects(getConversation(a, chatB.id));
+  assert.deepEqual((await workerDb.whatsAppConnection.findMany({ select: { id: true } })).map(row => row.id).sort(),
+    [pendingA.id, pendingB.id].sort());
+  await assert.rejects(workerDb.conversationMessage.create({
+    data: { tenantId: a.tenantId, connectionId: pendingA.id, conversationId: chatB.id, direction: "INBOUND", status: "DELIVERED" },
+  }), /row-level security/);
+  await assert.rejects(workerDb.$executeRaw`
+    UPDATE public.whatsapp_connections SET "updatedAt" = now() WHERE id = ${pendingA.id}`, /row-level security/);
+  await workerDb.$transaction(async tx => {
+    assert.equal((await lockConnection(tx, pendingA.id, a.tenantId, profile))?.id, pendingA.id);
+    await assert.rejects(db.$transaction(async other => {
+      await other.$executeRaw`SET LOCAL lock_timeout TO '150ms'`;
+      await other.$executeRaw`
+        UPDATE public.whatsapp_connections SET "metaAssignment" = "metaAssignment" + 1 WHERE id = ${pendingA.id}`;
+    }), /lock timeout/);
+  });
 
   const draft: MetaDraft = { type: "button", body: "Comprar", buttons: [{ id: "BUY_NOW", title: "Comprar" }] };
   const flow = await db.salesFlow.create({ data: {
@@ -242,11 +409,12 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
       { id: "choice-checkout", source: "choice", sourceHandle: "BUY_NOW", target: "checkout" }],
   } });
   const outboundA = { tenantId: a.tenantId, conversationId: chatA.id, operationId: randomUUID(), flowVersionId: version.id, messageNode: "offer" };
-  await assert.rejects(sendManagedMetaOutbound({ ...outboundA, tenantId: b.tenantId }));
-  await assert.rejects(sendManagedMetaOutbound({ ...outboundA, tenantId: b.tenantId, conversationId: chatB.id }));
-  assert.equal((await sendManagedMetaOutbound(outboundA)).status, "ACCEPTED");
-  assert.equal((await sendManagedMetaOutbound(outboundA)).status, "ACCEPTED");
-  assert.equal((await sendManagedMetaOutbound({
+  await assert.rejects(sendManagedMetaOutbound(b, { ...outboundA, tenantId: b.tenantId }));
+  await assert.rejects(sendManagedMetaOutbound(b, { ...outboundA, tenantId: b.tenantId, conversationId: chatB.id }));
+  await assert.rejects(sendManagedMetaOutbound({ ...a, userId: b.userId }, outboundA));
+  assert.equal((await sendManagedMetaOutbound(a, outboundA)).status, "ACCEPTED");
+  assert.equal((await sendManagedMetaOutbound(a, outboundA)).status, "ACCEPTED");
+  assert.equal((await sendManagedMetaOutbound(b, {
     tenantId: b.tenantId, conversationId: chatB.id, operationId: randomUUID(), text: "Hola negocio B",
   })).status, "ACCEPTED");
   assert.deepEqual(sent, [`/v27.0/${assetA.phoneNumberId}/messages:Bearer ${assetA.token}`,
@@ -294,21 +462,100 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
 
   simulateTimeout = true;
   const ambiguous = { tenantId: b.tenantId, conversationId: chatB.id, operationId: randomUUID(), text: "Resultado ambiguo" };
-  assert.equal((await sendManagedMetaOutbound(ambiguous)).status, "UNCONFIRMED");
-  assert.equal((await sendManagedMetaOutbound(ambiguous)).status, "UNCONFIRMED");
-  await assert.rejects(sendManagedMetaOutbound({ ...ambiguous, operationId: randomUUID() }), /Reconcilie/);
+  assert.equal((await sendManagedMetaOutbound(b, ambiguous)).status, "UNCONFIRMED");
+  assert.equal((await sendManagedMetaOutbound(b, ambiguous)).status, "UNCONFIRMED");
+  await assert.rejects(sendManagedMetaOutbound(b, { ...ambiguous, operationId: randomUUID() }), /Reconcilie/);
   assert.equal(sent.length, 3);
+  assert.equal((await deliver(assetB, {
+    ...selection, id: "wamid.awaiting", context: { id: "wamid.recovered" },
+  })).status, 200);
+  await drainMeta();
+  const deferred = await db.webhookEvent.findFirstOrThrow({ where: { connectionId: pendingB.id, error: "META_AWAITING_WAMID" } });
+  assert.equal(deferred.status, "RECEIVED");
+  assert.equal(deferred.metaAttempts, 1);
+  assert.equal(deferred.metaLeaseUntil, null);
+  assert(deferred.metaAvailableAt > new Date());
   const status = { id: "wamid.recovered", timestamp: String(Math.floor(Date.now() / 1000)),
     status: "delivered", recipient_id: sender, biz_opaque_callback_data: ambiguous.operationId };
   await deliver(assetB, status, undefined, "statuses");
   await drainMeta();
   assert.equal((await db.outboundMessage.findUniqueOrThrow({ where: { id: ambiguous.operationId } })).status, "ACCEPTED");
+  const recovered = await db.outboundMessage.findUniqueOrThrow({ where: { id: ambiguous.operationId }, include: { message: true } });
+  assert.equal(recovered.message.externalId, "wamid.recovered");
+  assert.equal(recovered.message.status, "DELIVERED");
+  await db.webhookEvent.update({ where: { id: deferred.id }, data: { metaAvailableAt: new Date(0) } });
+  await drainMeta();
+  assert.equal((await db.webhookEvent.findUniqueOrThrow({ where: { id: deferred.id } })).metaAttempts, 2);
+  simulateTimeout = false;
 
+  const listDraft: MetaDraft = { type: "list", body: "Opciones", header: "", button: "Ver",
+    sections: [{ title: "Compra", rows: [{ id: "BUY_NOW", title: "Comprar" }] }] };
+  const listVersion = await db.salesFlowVersion.create({ data: {
+    tenantId: a.tenantId, flowId: flow.id, version: 2, templates: [], globalFlows: [], createdById: a.userId,
+    nodes: [node("offer", "MESSAGE", { metaDraft: listDraft }), node("choice", "DECISION", { options: metaOptions(listDraft) }),
+      node("checkout", "CHECKOUT", {})],
+    edges: [{ id: "offer-choice", source: "offer", target: "choice" },
+      { id: "choice-checkout", source: "choice", sourceHandle: "BUY_NOW", target: "checkout" }],
+  } });
+  const listSend = await sendManagedMetaOutbound(a, { ...outboundA, operationId: randomUUID(), flowVersionId: listVersion.id });
+  assert.equal(listSend.status, "ACCEPTED");
+  const listWamid = (await db.outboundMessage.findUniqueOrThrow({ where: { id: listSend.operationId } })).providerMessageId;
+  await deliver(assetA, { ...selection, id: "wamid.listReply", timestamp: incoming("wamid.listReply").timestamp,
+    context: { id: listWamid }, interactive: { type: "list_reply", list_reply: { id: "BUY_NOW" } } });
+  await drainMeta();
+  assert.equal(await db.conversationEvent.count({ where: { conversationId: chatA.id, description: { startsWith: "CHECKOUT_SIMULATED" } } }), 2);
+
+  const oldPhone = "15555550198";
+  await deliver(assetB, { ...incoming("wamid.old"), from: oldPhone,
+    timestamp: String(Math.floor(Date.now() / 1000) - 86_500) });
+  await drainMeta();
+  const oldChat = await db.conversation.findFirstOrThrow({ where: { connectionId: pendingB.id, contact: { phone: oldPhone } } });
+  const outsideWindow = await sendManagedMetaOutbound(b, {
+    operationId: randomUUID(), tenantId: b.tenantId, conversationId: oldChat.id, text: "Sin ventana",
+  });
+  assert.equal(outsideWindow.status, "FAILED");
+  assert.equal(sent.length, 4);
+
+  const templateFlow = await db.salesFlow.create({ data: {
+    tenantId: b.tenantId, slug: randomUUID(), name: "Plantilla", scope: "GLOBAL", createdById: b.userId, updatedById: b.userId,
+  } });
+  const templateVersion = await db.salesFlowVersion.create({ data: {
+    tenantId: b.tenantId, flowId: templateFlow.id, version: 1, templates: [], globalFlows: [], createdById: b.userId,
+    nodes: [node("offer", "MESSAGE", { metaDraft: { type: "template", name: "confirmed", language: "es_PE" } })], edges: [],
+  } });
+  templateFixture.duringVerification = async () => {
+    await db.salesFlowVersion.update({ where: { id: templateVersion.id },
+      data: { revision: { increment: 1 }, nodes: [node("offer", "MESSAGE", { metaDraft: { type: "text", body: "Editado" } })] } });
+  };
+  const templateInput = {
+    operationId: randomUUID(), tenantId: b.tenantId, conversationId: oldChat.id, flowVersionId: templateVersion.id, messageNode: "offer",
+  };
+  assert.equal((await sendManagedMetaOutbound(b, templateInput)).status, "ACCEPTED");
+  assert.equal((await sendManagedMetaOutbound(b, templateInput)).status, "ACCEPTED");
+  assert.equal(templateLookup.mock.callCount(), 1);
+  const templateSent = await db.outboundMessage.findUniqueOrThrow({ where: { id: templateInput.operationId } });
+  assert.equal((templateSent.metaSnapshot as { revision?: number }).revision, templateVersion.revision);
+  assert.deepEqual(sentTypes, ["interactive", "text", "text", "interactive", "template"]);
+
+  assert.equal((await deliver(assetA, incoming("wamid.oldLease"))).status, 200);
+  await db.webhookEvent.updateMany({
+    where: { connectionId: pendingA.id, status: "RECEIVED" },
+    data: { metaAttempts: 1, metaLeaseUntil: new Date(Date.now() - 1000) },
+  });
+  await db.outboundMessage.update({
+    where: { id: outboundA.operationId }, data: { status: "SENDING", nextAttemptAt: new Date(Date.now() - 1000) },
+  });
   const disconnected = await disconnectConnection(a, pendingA.id);
   assert.equal(disconnected.isPrimary, false);
   await assert.rejects(createOrder(a, purchase, randomUUID(), context), /verificada y activa/);
   const revoked = await db.whatsAppConnection.findUniqueOrThrow({ where: { id: pendingA.id } });
   assert.equal(managedCredential(revoked), null);
+  await drainMeta();
+  assert.equal((await db.outboundMessage.findUniqueOrThrow({ where: { id: outboundA.operationId } })).status, "UNCONFIRMED");
+  assert.equal(await db.webhookEvent.count({ where: { connectionId: pendingA.id, error: "META_ASSIGNMENT_CHANGED", metaAttempts: 2 } }), 1);
+  assert.equal((await deliver(assetA, { ...status, id: "wamid.test1", biz_opaque_callback_data: outboundA.operationId },
+    undefined, "statuses")).status, 200);
+  assert.equal(await drainMeta(), 0);
   assert.equal((await verifyConnection(a, pendingA.id)).status, "PENDING");
   assert.equal((await db.whatsAppConnection.findUniqueOrThrow({ where: { id: legacy.id } })).credentials, "unchanged-fixture");
 });

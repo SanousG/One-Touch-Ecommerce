@@ -2,7 +2,7 @@ import "server-only";
 import type { Prisma } from "@prisma/client";
 import { metaTransaction, verifyMetaDatabase } from "./database";
 import { normalize, type InboundEvent } from "./events";
-import { activeMeta, isSyntheticSecret, metaIdentity, metaProfile, type MetaProfile } from "./profile";
+import { activeMeta, isSyntheticSecret, metaBindingSelect, metaIdentity, metaProfile, type MetaProfile } from "./profile";
 import { BodyError, equalSecret, hmac, readWebBytes, validSignature } from "./security";
 
 function text(status: number, body: string) {
@@ -33,7 +33,9 @@ async function persist(events: InboundEvent[], profile: MetaProfile) {
   return metaTransaction(async tx => {
     await verifyMetaDatabase(tx, profile);
     const ids = [...new Set(events.flatMap(event => event.phone_number_id ? [event.phone_number_id] : []))];
-    const bindings = await tx.whatsAppConnection.findMany({ where: { metaPhoneNumberId: { in: ids } } });
+    const bindings = await tx.whatsAppConnection.findMany({
+      where: { metaPhoneNumberId: { in: ids } }, select: metaBindingSelect,
+    });
     const byNumber = new Map(bindings.map(binding => [binding.metaPhoneNumberId, binding]));
     const data: Prisma.WebhookEventCreateManyInput[] = events.map(event => {
       const binding = byNumber.get(event.phone_number_id) ?? null;

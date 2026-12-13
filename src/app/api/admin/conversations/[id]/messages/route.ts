@@ -28,7 +28,7 @@ export async function POST(request: Request, { params }: Context) {
       }
       try {
         const input = selection ? { ...scope, ...selection } : { ...scope, text: text.trim() };
-        const result = body.mode === "meta-send" ? await sendManagedMetaOutbound(input) : await simulateMetaOutbound(input);
+        const result = body.mode === "meta-send" ? await sendManagedMetaOutbound(actor, input) : await simulateMetaOutbound(input);
         return Response.json(result, { status: 201 });
       } catch {
         throw new InboxError("La operación Meta no pudo completarse. Revise la conexión, el borrador y los envíos pendientes.", 409);

@@ -1,5 +1,5 @@
 import "server-only";
-import type { WhatsAppConnection } from "@prisma/client";
+import type { Prisma, WhatsAppConnection } from "@prisma/client";
 import type { Sender } from "./events";
 import { restrictedDeployment } from "../../deployment";
 
@@ -150,7 +150,15 @@ export function metaWamid(profile: MetaProfile, wamid: string) {
   return profile.synthetic ? wamid.startsWith("wamid.synthetic-m4.") : /^wamid\.[A-Za-z0-9_+/=-]{1,500}$/.test(wamid);
 }
 
-export function activeMeta(connection: WhatsAppConnection | null, profile: MetaProfile): connection is WhatsAppConnection & {
+export const metaBindingSelect = {
+  id: true, tenantId: true, provider: true, status: true, verifiedPhone: true,
+  metaSynthetic: true, metaManaged: true, metaAssignment: true, metaWabaId: true, metaPhoneNumberId: true,
+  metaCredentialRef: true, metaCredentialExpiresAt: true,
+} as const satisfies Prisma.WhatsAppConnectionSelect;
+
+export function activeMeta<T extends Pick<WhatsAppConnection, keyof typeof metaBindingSelect>>(
+  connection: T | null, profile: MetaProfile,
+): connection is T & {
   metaAssignment: number; metaPhoneNumberId: string; metaWabaId: string;
 } {
   if (!connection || connection.provider !== "META" || connection.status !== "CONNECTED" ||
