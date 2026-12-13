@@ -193,8 +193,11 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
   }
   const cookieA = await login(a.tenantId);
   const cookieB = await login(b.tenantId);
-  const admin = (path: string, cookie = cookieA, method = "GET", input?: unknown) => fetch(`${origin}/api/admin/${path}`, {
-    method, headers: { cookie, origin, "content-type": "application/json" }, body: input === undefined ? undefined : JSON.stringify(input),
+  const admin = (
+    path: string, cookie = cookieA, method = "GET", input?: unknown, extraHeaders?: Record<string, string>,
+  ) => fetch(`${origin}/api/admin/${path}`, {
+    method, headers: { cookie, origin, "content-type": "application/json", ...extraHeaders },
+    body: input === undefined ? undefined : JSON.stringify(input),
   });
   async function result<T>(response: Promise<Response>, key: string, expected = 200): Promise<T> {
     const received = await response;
@@ -303,7 +306,15 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
 
   await t.test("Alta habitual por sesión: Meta primero para dos tenants, Wasender como alternativa", async () => {
     await stopApp(app);
-    app = await startApp({ META_MANAGED_ONBOARDING_ENABLED: "true", META_REGISTRATION_ENABLED: "false" });
+    app = await startApp({
+      VERCEL: "1", VERCEL_ENV: "production", VERCEL_TARGET_ENV: "production",
+      VERCEL_PROJECT_PRODUCTION_URL: "one-touch-ecommerce.vercel.app",
+      META_M4_MODE: "", META_REGISTRATION_ENABLED: "false",
+      META_M42_ENABLE_INGRESS: "false", META_M42_ENABLE_PROCESSING: "false", META_M42_APPROVE_ONE_SEND: "false",
+      META_MANAGED_ONBOARDING_ENABLED: "true", META_MANAGED_INGRESS_ENABLED: "false",
+      META_MANAGED_PROCESSING_ENABLED: "false", META_MANAGED_SEND_ENABLED: "false",
+      META_MANAGED_APPROVAL_SECRET: undefined,
+    });
     try {
       const operator = await login(a.tenantId, "OPERATOR");
       const payload = { provider: "META", name: `Managed ${suffix}`, wabaId: `110${suffix}`, phoneNumberId: `120${suffix}` };
@@ -330,6 +341,10 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
         const other = cookie === cookieA ? cookieB : cookieA;
         assert.equal((await admin(`whatsapp/connections/${connection.id}/disconnect`, other, "POST")).status, 404);
       }
+      assert.equal((await fetch(url)).status, 404);
+      assert.equal((await post(envelope())).status, 404);
+      assert.equal((await reconcile()).status, 404);
+      assert.equal((await fetch(`${origin}/api/internal/meta/approval`, { method: "POST" })).status, 404);
     } finally {
       await stopApp(app);
       app = await startApp();
@@ -753,7 +768,12 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
     await runFunction();
     const details = await getConversation(chat.id);
     assert.equal(details.events.filter(item => item.description.startsWith("CHECKOUT_SIMULATED")).length, 1);
-    assert.equal((await admin(`conversations/${chat.id}/order`, cookieA, "POST", {})).status, 409);
+    const blockedOrder = await admin(`conversations/${chat.id}/order`, cookieA, "POST", {
+      customerName: "Contacto sintético", deliveryMode: "PICKUP", paymentMethod: "CASH_ON_DELIVERY",
+      items: [{ variantId: "unused-variant", quantity: 1 }],
+    }, { "Idempotency-Key": randomUUID() });
+    assert.equal(blockedOrder.status, 409);
+    assert.match((await blockedOrder.json()).error, /conexión Meta oficial/);
     assert.equal(await db.order.count({ where: { conversationId: chat.id } }), 0);
     const page = await fetch(`${origin}/dashboard/conversations?connection=${binding.id}&conversation=${chat.id}`, { headers: { cookie: cookieA } });
     assert.equal(page.status, 200);

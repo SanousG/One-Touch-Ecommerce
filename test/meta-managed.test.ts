@@ -5,7 +5,6 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
 import { defaultConfig } from "../src/lib/flows/types";
 import { metaOptions, type MetaDraft } from "../src/lib/flows/meta-preview";
-import { getPrisma } from "../src/lib/db/prisma";
 import { createOrder } from "../src/lib/commerce/service";
 import { getConversation } from "../src/lib/whatsapp/conversations";
 import { managedCredential } from "../src/lib/whatsapp/meta/managed-credentials";
@@ -82,6 +81,8 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
   const marker = "f3589546-acc2-4199-a933-ae140b92af30";
   const runtime = new URL(fixture);
   runtime.username = dbRole;
+  const runtimePassword = randomUUID();
+  runtime.password = runtimePassword;
   const testEnv = {
     DATABASE_URL: fixture.href, META_MANAGED_ONBOARDING_ENABLED: "true", NODE_ENV: "test",
     WHATSAPP_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
@@ -91,19 +92,26 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
   const oldEnv = { ...process.env };
   Object.assign(process.env, testEnv);
   delete process.env.VERCEL;
-  const db = getPrisma();
-  await db.$executeRawUnsafe(`CREATE ROLE ${dbRole} LOGIN PASSWORD 'fixture_only_local'`);
+  // Production uses one connection per instance; the fixture permits two concurrent transactions.
+  const clients = globalThis as typeof globalThis & { prisma?: PrismaClient; metaPrisma?: PrismaClient };
+  const previousPrisma = clients.prisma;
+  const previousMetaPrisma = clients.metaPrisma;
+  const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: fixture.href, max: 2 }) });
+  clients.prisma = db;
+  await db.$executeRawUnsafe(`CREATE ROLE ${dbRole} LOGIN PASSWORD '${runtimePassword}'`);
   await db.$executeRawUnsafe(`GRANT USAGE ON SCHEMA public TO ${dbRole}`);
   await db.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${dbRole}`);
   await db.$executeRawUnsafe("REVOKE CREATE ON SCHEMA public FROM PUBLIC");
   await db.$executeRawUnsafe(`COMMENT ON DATABASE postgres IS 'ecommerce-meta-managed:${marker}'`);
   const workerDb = new PrismaClient({ adapter: new PrismaPg({ connectionString: runtime.href, max: 1 }) });
-  (globalThis as typeof globalThis & { metaPrisma: PrismaClient }).metaPrisma = workerDb;
+  clients.metaPrisma = workerDb;
   const tenants: string[] = [];
   const users: string[] = [];
   const receivedKeys = new Set<string>();
   t.after(async () => {
     process.env = oldEnv;
+    clients.prisma = previousPrisma;
+    clients.metaPrisma = previousMetaPrisma;
     await workerDb.$disconnect();
     await db.webhookEvent.deleteMany({ where: { dedupeKey: { in: [...receivedKeys] } } });
     await db.user.deleteMany({ where: { id: { in: users } } });
@@ -134,6 +142,14 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
   const [pendingA, pendingB] = await Promise.all([start(a, assetA), start(b, assetB)]);
   assert.equal(pendingA.status, "PENDING");
   assert.equal(pendingB.status, "PENDING");
+  assert.equal(pendingA.metaPhoneNumberId, null);
+  assert.equal(pendingB.metaPhoneNumberId, null);
+  await assert.rejects(db.whatsAppConnection.update({
+    where: { id: legacy.id }, data: { metaCredentialExpiresAt: new Date() },
+  }), /whatsapp_managed_meta_identity/);
+  await assert.rejects(db.whatsAppConnection.update({
+    where: { id: pendingA.id }, data: { metaManaged: false },
+  }), /Meta connection onboarding mode is immutable/);
   const approve = (actor: typeof a, connection: { id: string; metaAssignment: number | null }, asset: typeof assetA) =>
     approveManagedMeta({ ...asset, tenantId: actor.tenantId, connectionId: connection.id, assignment: connection.metaAssignment },
       settings, (request, config) => verifyManagedMetaAsset(request, config, graphFixture(asset)));
@@ -184,6 +200,9 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
   assert.equal(approvedB.verifiedPhone, assetB.number);
   const claim = await start(b, { ...assetA, phoneNumberId: "1099" }, "Otro número del mismo WABA");
   await assert.rejects(approve(b, claim, { ...assetA, phoneNumberId: "1099" }), /ya está asignado/);
+  const sameNumber = { ...assetB, wabaId: "5001", phoneNumberId: assetA.phoneNumberId };
+  const duplicate = await start(b, sameNumber, "Número ya reclamado");
+  await assert.rejects(approve(b, duplicate, sameNumber), /ya está asignado/);
   assert.equal((await db.whatsAppConnection.findUniqueOrThrow({ where: { id: legacy.id } })).isPrimary, true);
   await selectPrimaryConnection(a, approvedA.id);
   assert.deepEqual((await listConnections(a)).filter(row => row.isPrimary).map(row => row.id), [approvedA.id]);
@@ -263,6 +282,15 @@ test("Meta comercial: dos conexiones, webhook, envío y Checkout manual en Postg
   assert.equal(manual.total, "10.00");
   assert.equal((await db.productVariant.findUniqueOrThrow({ where: { id: variant.id } })).stockReserved, 1);
   assert.equal((await db.order.findUniqueOrThrow({ where: { id: manual.id } })).conversationId, chatA.id);
+  const competingPurchase = { ...purchase, items: [{ variantId: variant.id, quantity: 3 }] };
+  const competing = await Promise.allSettled([
+    createOrder(a, competingPurchase, randomUUID(), context),
+    createOrder(a, competingPurchase, randomUUID(), context),
+  ]);
+  assert.equal(competing.filter(result => result.status === "fulfilled").length, 1);
+  const rejected = competing.find(result => result.status === "rejected");
+  assert.match(String(rejected?.reason), /Stock insuficiente/);
+  assert.equal((await db.productVariant.findUniqueOrThrow({ where: { id: variant.id } })).stockReserved, 4);
 
   simulateTimeout = true;
   const ambiguous = { tenantId: b.tenantId, conversationId: chatB.id, operationId: randomUUID(), text: "Resultado ambiguo" };
