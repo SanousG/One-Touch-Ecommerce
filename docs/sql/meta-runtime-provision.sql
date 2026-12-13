@@ -22,15 +22,56 @@ CREATE ROLE ecommerce_runtime_meta LOGIN NOINHERIT NOSUPERUSER
 DO $$
 DECLARE
   target oid := 'ecommerce_runtime_meta'::regrole;
+  owner_role oid := 'postgres'::regrole;
+  auto_rls oid := to_regprocedure('public.rls_auto_enable()');
+  stats_views oid[];
   tables text[] := ARRAY['whatsapp_connections','webhook_events',
     'whatsapp_contacts','conversations','conversation_messages',
     'conversation_events','outbound_messages'];
 BEGIN
   IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = 'public' AND c.relname = ANY(tables) AND c.relkind = 'r'
-        AND c.relrowsecurity AND NOT c.relforcerowsecurity AND c.relowner = 'postgres'::regrole
+        AND c.relrowsecurity AND NOT c.relforcerowsecurity AND c.relowner = owner_role
         AND NOT EXISTS (SELECT FROM pg_policy p WHERE p.polrelid = c.oid)) <> 7
   THEN RAISE EXCEPTION 'Unexpected ownership, RLS or existing policy'; END IF;
+
+  IF has_schema_privilege(target, to_regnamespace('extensions'), 'USAGE')
+  THEN RAISE EXCEPTION 'Unexpected USAGE on extensions'; END IF;
+
+  -- The only preexisting relation ACLs tolerated outside the system catalogs:
+  -- SELECT on both genuine extension views, unreachable without schema USAGE.
+  SELECT array_agg(c.oid) INTO stats_views
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.objsubid = 0
+    AND d.refclassid = 'pg_extension'::regclass AND d.refobjsubid = 0 AND d.deptype = 'e'
+  JOIN pg_extension e ON e.oid = d.refobjid AND e.extnamespace = n.oid
+  WHERE n.nspname = 'extensions' AND e.extname = 'pg_stat_statements'
+    AND c.relname IN ('pg_stat_statements','pg_stat_statements_info')
+    AND c.relkind = 'v' AND c.relowner = owner_role
+    AND NOT has_schema_privilege(target,n.oid,'USAGE')
+    AND has_table_privilege(target,c.oid,'SELECT')
+    AND NOT has_table_privilege(target,c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+    AND NOT has_any_column_privilege(target,c.oid,'INSERT,UPDATE,REFERENCES');
+  IF cardinality(stats_views) IS DISTINCT FROM 2 THEN stats_views := ARRAY[]::oid[]; END IF;
+
+  -- No implicit trust in a name or a substring of a PL/pgSQL body. The
+  -- administrator must pin the complete, separately reviewed definition.
+  IF auto_rls IS NOT NULL OR EXISTS (SELECT FROM pg_event_trigger WHERE evtname = 'ensure_rls') THEN
+    IF NOT EXISTS (
+      SELECT FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+      JOIN pg_event_trigger t ON t.evtfoid = p.oid
+      WHERE p.oid = auto_rls AND p.proowner = owner_role AND p.prokind = 'f'
+        AND p.prorettype = 'event_trigger'::regtype AND p.pronargs = 0 AND NOT p.proretset
+        AND p.prosecdef AND p.prosupport = 0 AND l.lanname = 'plpgsql'
+        AND p.proconfig = ARRAY['search_path=pg_catalog']
+        AND encode(sha256(convert_to(pg_get_functiondef(p.oid), 'UTF8')), 'hex') =
+            current_setting('meta_runtime.reviewed_rls_sha256', true)
+        AND t.evtname = 'ensure_rls' AND t.evtevent = 'ddl_command_end' AND t.evtenabled = 'O'
+        AND pg_get_userbyid(t.evtowner) = current_setting('meta_runtime.reviewed_rls_event_owner', true)
+        AND cardinality(t.evttags) = 3 AND t.evttags @> ARRAY['CREATE TABLE','CREATE TABLE AS','SELECT INTO']
+        AND NOT EXISTS (SELECT FROM pg_event_trigger other WHERE other.evtfoid = p.oid AND other.oid <> t.oid)
+    ) THEN RAISE EXCEPTION 'Unexpected ensure_rls event or unreviewed rls_auto_enable definition'; END IF;
+  END IF;
 
   IF EXISTS (SELECT FROM pg_auth_members WHERE member = target OR
              (roleid = target AND (inherit_option OR set_option)))
@@ -38,8 +79,8 @@ BEGIN
      OR EXISTS (SELECT FROM pg_namespace WHERE has_schema_privilege(target, oid, 'CREATE'))
      OR EXISTS (
        SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-       WHERE n.nspname NOT IN ('pg_catalog','information_schema')
-         AND n.nspname NOT LIKE 'pg_toast%'
+        WHERE c.oid <> ALL(coalesce(stats_views, ARRAY[]::oid[]))
+          AND (c.oid >= 16384 OR n.nspname NOT IN ('pg_catalog','information_schema'))
          AND CASE
            WHEN c.relkind IN ('r','p','v','m','f') THEN
              has_table_privilege(target,c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
@@ -48,13 +89,44 @@ BEGIN
            ELSE false
          END
      )
-     OR EXISTS (
-       SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-       WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')
-         AND (n.nspname = 'public' OR has_schema_privilege(target,n.oid,'USAGE'))
-         AND has_function_privilege(target,p.oid,'EXECUTE')
-     )
   THEN RAISE EXCEPTION 'Unexpected privilege effective through PUBLIC or membership'; END IF;
+
+  -- An invoker wrapper can also expose extension statistics (for example a
+  -- parsed SQL body with pre-resolved OIDs). Do not try to parse arbitrary
+  -- routines for dependencies. Fail closed on all other reachable routines
+  -- outside the PostgreSQL core, including extensions installed in pg_catalog
+  -- and functions reached via existing application table triggers.
+  IF EXISTS (
+    SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE (p.prosecdef OR p.oid >= 16384 OR n.nspname NOT IN ('pg_catalog','information_schema'))
+      AND (
+        ((n.nspname = 'public' OR has_schema_privilege(target,n.oid,'USAGE'))
+          AND has_function_privilege(target,p.oid,'EXECUTE'))
+        OR EXISTS (
+          SELECT FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+          WHERE t.tgfoid = p.oid AND NOT t.tgisinternal AND t.tgenabled <> 'D'
+            AND c.relnamespace = 'public'::regnamespace AND c.relname = ANY(tables)
+        )
+      )
+      AND p.oid IS DISTINCT FROM auto_rls
+      AND NOT (
+        n.nspname = 'public' AND p.proowner = owner_role AND NOT p.prosecdef
+        AND p.prokind = 'f' AND NOT p.proretset AND p.proconfig IS NULL AND p.prosupport = 0
+        AND p.prolang = (SELECT oid FROM pg_language WHERE lanname = 'plpgsql')
+        AND EXISTS (
+          SELECT FROM (VALUES
+            ('next_order_number', '25'::oidvector, 'integer'::regtype,
+             'ef3ca2147db0743306b0d75db14891eaed10a082cb52ad201ea1c20310cdc022'),
+            ('pin_whatsapp_meta_binding', ''::oidvector, 'trigger'::regtype,
+             'e87523debbad3728b4f098ad3fbc798c5137f0b85017f4e0c7ef1d1bcf47a901'),
+            ('preserve_managed_meta_mode', ''::oidvector, 'trigger'::regtype,
+             'dbcf07727fa8f028973ba3fe024735cfc405365eefcce776f38945639c2057ad')
+          ) AS reviewed(name,args,result,body_sha256)
+          WHERE p.proname = reviewed.name AND p.proargtypes = reviewed.args AND p.prorettype = reviewed.result
+            AND encode(sha256(convert_to(replace(p.prosrc, E'\r\n', E'\n'), 'UTF8')), 'hex') = reviewed.body_sha256
+        )
+      )
+  ) THEN RAISE EXCEPTION 'Unexpected privilege effective on an unreviewed routine'; END IF;
 END $$;
 
 GRANT CONNECT ON DATABASE postgres TO ecommerce_runtime_meta;

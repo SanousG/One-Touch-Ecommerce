@@ -1,5 +1,6 @@
 -- Disable application use and drain this login's pool before running.
 -- This transaction only reverses meta-runtime-provision.sql.
+-- Preserve existing PUBLIC ACLs, extensions and automatic RLS event triggers.
 BEGIN;
 SET LOCAL lock_timeout TO '3s';
 DO $$
