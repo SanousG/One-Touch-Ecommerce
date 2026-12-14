@@ -2,7 +2,7 @@ import "server-only";
 import { get } from "node:https";
 import { assertCommercialRuntime, restrictedDeployment } from "../../deployment";
 import { asObject } from "./events";
-import { e164Digits, metaIdPattern } from "./profile";
+import { e164Digits, hostedMetaProject, metaIdPattern } from "./profile";
 import { hmac } from "./security";
 import type { ApprovedMetaTemplate } from "./messages";
 
@@ -10,6 +10,12 @@ export const graphOrigin = new URL("https://graph.facebook.com");
 export const graphVersionPattern = /^v[1-9]\d{0,2}\.\d{1,2}$/;
 export const managedTokenPattern = /^[A-Za-z0-9_-]{24,4096}$/;
 const permissions = ["whatsapp_business_management", "whatsapp_business_messaging"];
+const betaTestNumber = {
+  appId: "1460613475453846",
+  wabaId: "1618870733603299",
+  phoneNumberId: "1396653606873901",
+  number: "15551386246",
+};
 
 export class MetaVerificationError extends Error {}
 
@@ -85,7 +91,7 @@ async function findGraphRow(
 }
 
 export async function verifyManagedMetaAsset(
-  input: { wabaId: string; phoneNumberId: string; token: string },
+  input: { wabaId: string; phoneNumberId: string; token: string; tenantId?: string },
   settings: NonNullable<ReturnType<typeof managedGraphSettings>>,
   read: GraphRead = graphRead,
 ) {
@@ -121,8 +127,14 @@ export async function verifyManagedMetaAsset(
   ]);
   const number = typeof phone?.display_phone_number === "string"
     ? phone.display_phone_number.replace(/^[+]/, "").replace(/[\s().-]/g, "") : "";
-  if (phone?.code_verification_status !== "VERIFIED" || phone.status !== "CONNECTED" ||
-      phone.host_platform !== "CLOUD_API" || !e164Digits.test(number)) {
+  // Only the official BETA sandbox can be approved with this Graph status.
+  const betaExpired = phone?.code_verification_status === "EXPIRED" &&
+    process.env.META_MANAGED_BETA_TEST_NUMBER_ENABLED === "true" && hostedMetaProject() &&
+    Boolean(input.tenantId) && input.tenantId === process.env.META_MANAGED_BETA_TEST_TENANT_ID &&
+    appId === betaTestNumber.appId && wabaId === betaTestNumber.wabaId &&
+    phoneNumberId === betaTestNumber.phoneNumberId && number === betaTestNumber.number;
+  if (!phone || (phone.code_verification_status !== "VERIFIED" && !betaExpired) ||
+      phone.status !== "CONNECTED" || phone.host_platform !== "CLOUD_API" || !e164Digits.test(number)) {
     throw new MetaVerificationError("El número no pertenece al WABA o no está verificado y conectado a Cloud API");
   }
   if (!subscription || subscription.override_callback_uri) {

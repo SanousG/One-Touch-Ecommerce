@@ -190,7 +190,7 @@ export async function approveManagedMeta(
   }
   let verified;
   try {
-    verified = await verify({ wabaId, phoneNumberId, token }, settings);
+    verified = await verify({ wabaId, phoneNumberId, token, tenantId: row.tenantId }, settings);
   } catch (error) {
     throw new WhatsAppError(error instanceof MetaVerificationError ? error.message : "No se pudo verificar el activo Meta", 409);
   }

@@ -29,6 +29,10 @@ const makeAsset = (value: number) => ({
 });
 const assetA = makeAsset(1);
 const assetB = makeAsset(2);
+const betaSettings = { ...settings, appId: "1460613475453846", version: "v25.0" };
+const betaAsset = {
+  ...assetA, wabaId: "1618870733603299", phoneNumberId: "1396653606873901", number: "15551386246",
+};
 
 // The driver ships without declarations. Describe only its simple-query API used by this fixture.
 const { Client } = createRequire(import.meta.url)("pg") as {
@@ -39,15 +43,28 @@ const { Client } = createRequire(import.meta.url)("pg") as {
   };
 };
 
-function graphFixture(asset: typeof assetA, overrides: { valid?: boolean; subscribed?: boolean; status?: string; extraTarget?: string } = {}) {
+function graphFixture(asset: typeof assetA, overrides: {
+  valid?: boolean;
+  subscribed?: boolean;
+  status?: string;
+  extraTarget?: string;
+  codeVerificationStatus?: string;
+  hostPlatform?: string;
+  expiresAt?: number;
+  dataAccessExpiresAt?: number;
+  overrideCallback?: string;
+  reportedPhoneNumberId?: string;
+  issuerAppId?: string;
+} = {}, config = settings) {
   return (url: URL, credential: string) => {
     assert.equal(url.origin, "https://graph.facebook.com");
-    const path = url.pathname.replace("/v27.0/", "");
+    const path = url.pathname.replace(`/${config.version}/`, "");
     if (path === "debug_token") {
-      assert.equal(credential, `${settings.appId}|${settings.appSecret}`);
+      assert.equal(credential, `${config.appId}|${config.appSecret}`);
       assert.equal(url.searchParams.get("input_token"), asset.token);
       return Promise.resolve({ data: {
-        app_id: settings.appId, is_valid: overrides.valid ?? true, expires_at: 0, data_access_expires_at: 0,
+        app_id: overrides.issuerAppId ?? config.appId, is_valid: overrides.valid ?? true,
+        expires_at: overrides.expiresAt ?? 0, data_access_expires_at: overrides.dataAccessExpiresAt ?? 0,
         granular_scopes: ["whatsapp_business_management", "whatsapp_business_messaging"].map(scope => ({
           scope, target_ids: overrides.extraTarget ? [asset.wabaId, overrides.extraTarget] : [asset.wabaId],
         })),
@@ -55,11 +72,14 @@ function graphFixture(asset: typeof assetA, overrides: { valid?: boolean; subscr
     }
     assert.equal(credential, asset.token);
     if (path === `${asset.wabaId}/phone_numbers`) return Promise.resolve({ data: [{
-      id: asset.phoneNumberId, status: overrides.status ?? "CONNECTED", code_verification_status: "VERIFIED",
-      host_platform: "CLOUD_API", display_phone_number: `+${asset.number}`,
+      id: overrides.reportedPhoneNumberId ?? asset.phoneNumberId, status: overrides.status ?? "CONNECTED",
+      code_verification_status: overrides.codeVerificationStatus ?? "VERIFIED",
+      host_platform: overrides.hostPlatform ?? "CLOUD_API", display_phone_number: `+${asset.number}`,
     }] });
     if (path === `${asset.wabaId}/subscribed_apps`) {
-      return Promise.resolve({ data: overrides.subscribed === false ? [] : [{ whatsapp_business_api_data: { id: settings.appId } }] });
+      return Promise.resolve({ data: overrides.subscribed === false ? [] : [{
+        whatsapp_business_api_data: { id: config.appId }, override_callback_uri: overrides.overrideCallback,
+      }] });
     }
     throw new Error("Unexpected mocked Graph request");
   };
@@ -82,6 +102,50 @@ test("verificación Graph sin red: token acotado, pertenencia, suscripción y pl
   };
   assert.deepEqual(await verifyManagedTemplate(assetA.wabaId, assetA.token, template, settings, readTemplate("Hola")), template);
   await assert.rejects(verifyManagedTemplate(assetA.wabaId, assetA.token, template, settings, readTemplate("Hola {{1}}")));
+});
+
+test("Graph BETA sin red: EXPIRED solo para el número oficial y el tenant autorizado", async t => {
+  const previousEnv = process.env;
+  t.after(() => { process.env = previousEnv; });
+  process.env = {
+    NODE_ENV: "production",
+    VERCEL: "1", VERCEL_ENV: "production", VERCEL_TARGET_ENV: "production",
+    VERCEL_PROJECT_PRODUCTION_URL: "ventas.onetouch.com.pe", META_PROJECT_HOST: "ventas.onetouch.com.pe",
+    META_MANAGED_BETA_TEST_TENANT_ID: "beta-tenant",
+  };
+  const beta = { ...betaAsset, tenantId: "beta-tenant" };
+  const expired = { codeVerificationStatus: "EXPIRED" };
+  const rejectBeta = (asset = beta, config = betaSettings) =>
+    assert.rejects(verifyManagedMetaAsset(asset, config, graphFixture(asset, expired, config)), /no está verificado/);
+
+  await rejectBeta();
+  process.env.META_MANAGED_BETA_TEST_NUMBER_ENABLED = "false";
+  await rejectBeta();
+  process.env.META_MANAGED_BETA_TEST_NUMBER_ENABLED = "true";
+  assert.deepEqual(await verifyManagedMetaAsset(beta, betaSettings, graphFixture(beta, expired, betaSettings)),
+    { number: beta.number, expiresAt: null });
+  for (const asset of [
+    { ...beta, tenantId: "otro-tenant" }, { ...beta, wabaId: assetA.wabaId },
+    { ...beta, phoneNumberId: assetA.phoneNumberId }, { ...beta, number: assetA.number },
+  ]) await rejectBeta(asset);
+  await rejectBeta(beta, settings);
+  const { tenantId, ...withoutTenant } = beta;
+  await assert.rejects(verifyManagedMetaAsset(withoutTenant, betaSettings, graphFixture(beta, expired, betaSettings)), /no está verificado/);
+
+  for (const invalid of [
+    { codeVerificationStatus: "NOT_VERIFIED" }, { status: "PENDING" }, { hostPlatform: "ON_PREMISE" },
+    { extraTarget: assetA.wabaId }, { valid: false }, { issuerAppId: settings.appId },
+    { expiresAt: 1 }, { dataAccessExpiresAt: 1 }, { reportedPhoneNumberId: assetA.phoneNumberId },
+    { subscribed: false }, { overrideCallback: "https://example.invalid/callback" },
+  ]) {
+    await assert.rejects(verifyManagedMetaAsset(beta, betaSettings, graphFixture(beta, { ...expired, ...invalid }, betaSettings)));
+  }
+  assert.deepEqual(await verifyManagedMetaAsset(assetA, settings, graphFixture(assetA)), { number: assetA.number, expiresAt: null });
+  delete process.env.META_MANAGED_BETA_TEST_TENANT_ID;
+  await rejectBeta();
+  process.env.META_MANAGED_BETA_TEST_TENANT_ID = tenantId;
+  process.env.VERCEL_ENV = "preview";
+  await rejectBeta();
 });
 
 test("Meta comercial bajo ACL/RLS: dos tenants, concurrencia, envío y Checkout manual", async t => {
@@ -202,6 +266,38 @@ test("Meta comercial bajo ACL/RLS: dos tenants, concurrencia, envío y Checkout 
       settings, (request, config) => verifyManagedMetaAsset(request, config, graphFixture(asset)));
   await assert.rejects(approve(b, pendingA, assetA), /no encontrada/);
   await assert.rejects(selectPrimaryConnection(a, pendingA.id), /verificada/);
+
+  await t.test("BETA PostgreSQL: aprueba la fila del tenant autorizado y conserva las otras solicitudes", async betaTest => {
+    const betaA = await start(a, betaAsset, "Meta BETA");
+    const betaB = await start(b, betaAsset, "Meta BETA");
+    betaTest.after(async () => {
+      await db.whatsAppConnection.deleteMany({ where: { id: { in: [betaA.id, betaB.id] } } });
+    });
+    const before = process.env;
+    process.env = {
+      ...before, VERCEL: "1", VERCEL_ENV: "production", VERCEL_TARGET_ENV: "production",
+      VERCEL_PROJECT_PRODUCTION_URL: "ventas.onetouch.com.pe", META_PROJECT_HOST: "ventas.onetouch.com.pe",
+      META_MANAGED_BETA_TEST_NUMBER_ENABLED: "true", META_MANAGED_BETA_TEST_TENANT_ID: a.tenantId,
+    };
+    try {
+      const approveExpired = (actor: typeof a, connection: typeof betaA, asset: typeof assetA) =>
+        approveManagedMeta({ ...asset, tenantId: actor.tenantId, connectionId: connection.id, assignment: null },
+          betaSettings, (request, config) =>
+            verifyManagedMetaAsset(request, config, graphFixture(asset, { codeVerificationStatus: "EXPIRED" }, config)));
+      await assert.rejects(approveExpired(b, betaB, betaAsset), /no está verificado/);
+      await assert.rejects(approveExpired(b, pendingB, assetB), /no está verificado/);
+      assert.deepEqual(await approveExpired(a, betaA, betaAsset), {
+        id: betaA.id, status: "CONNECTED", assignment: 1, verifiedPhone: betaAsset.number,
+      });
+      for (const pending of [betaB, pendingB]) {
+        const row = await db.whatsAppConnection.findUniqueOrThrow({ where: { id: pending.id } });
+        assert.equal(row.status, "PENDING");
+        assert.equal(row.metaAssignment, null);
+      }
+    } finally {
+      process.env = before;
+    }
+  });
 
   const host = "one-touch-ecommerce.vercel.app";
   const poolHost = "aws-1-us-west-2.pooler.supabase.com";
