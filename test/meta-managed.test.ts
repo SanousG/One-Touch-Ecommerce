@@ -6,8 +6,12 @@ import https from "node:https";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { Readable } from "node:stream";
 import { test } from "node:test";
+import { hashPassword } from "better-auth/crypto";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
+import { GET as listInternal, POST as createInternal } from "../src/app/api/admin/templates/route";
+import { GET as listOfficial, POST as submitOfficial } from "../src/app/api/admin/templates/meta/[connectionId]/route";
+import { getAuth } from "../src/lib/auth/auth";
 import { defaultConfig } from "../src/lib/flows/types";
 import { metaOptions, type MetaDraft } from "../src/lib/flows/meta-preview";
 import { createOrder } from "../src/lib/commerce/service";
@@ -297,6 +301,199 @@ test("Meta comercial bajo ACL/RLS: dos tenants, concurrencia, envío y Checkout 
     } finally {
       process.env = before;
     }
+  });
+
+  await t.test("Plantillas oficiales y catálogo interno: sesión, tenant, permisos y Graph simulado", async fixtureTest => {
+    const templateAsset = makeAsset(3);
+    const otherTemplateAsset = makeAsset(4);
+    const templateA = await start(a, templateAsset, "Plantillas A");
+    const templateB = await start(b, otherTemplateAsset, "Plantillas B");
+    await approve(a, templateA, templateAsset);
+    await approve(b, templateB, otherTemplateAsset);
+    const connectionA = await db.whatsAppConnection.findUniqueOrThrow({ where: { id: templateA.id } });
+    const connectionB = await db.whatsAppConnection.findUniqueOrThrow({ where: { id: templateB.id } });
+    fixtureTest.after(async () => {
+      await db.whatsAppConnection.deleteMany({ where: { id: { in: [connectionA.id, connectionB.id] } } });
+    });
+    const origin = "http://localhost:3000";
+    Object.assign(process.env, {
+      BETTER_AUTH_SECRET: `fixture-${randomUUID()}`, BETTER_AUTH_URL: origin, NEXT_PUBLIC_APP_URL: origin,
+      AUTH_COOKIES_SECURE: "false", META_MANAGED_SEND_ENABLED: "false", META_MANAGED_PROCESSING_ENABLED: "false",
+    });
+    async function login(tenantId: string, role: "OWNER" | "OPERATOR") {
+      const password = `fixture-${randomUUID()}`;
+      const user = await db.user.create({ data: {
+        name: "Fixture", email: `${randomUUID()}@example.invalid`, activeTenantId: tenantId,
+        memberships: { create: { tenantId, role } },
+      } });
+      users.push(user.id);
+      await db.account.create({
+        data: { providerId: "credential", accountId: user.id, userId: user.id, password: await hashPassword(password) },
+      });
+      const response = await getAuth().api.signInEmail({ body: { email: user.email, password }, asResponse: true });
+      assert.equal(response.status, 200);
+      const cookie = response.headers.getSetCookie().find(value => value.startsWith("better-auth.session_token="))?.split(";")[0];
+      assert(cookie);
+      return cookie;
+    }
+    const ownerCookie = await login(a.tenantId, "OWNER");
+    const operatorCookie = await login(a.tenantId, "OPERATOR");
+    const ownerBCookie = await login(b.tenantId, "OWNER");
+    function admin(path: string, cookie: string, input?: unknown) {
+      return new Request(`${origin}/api/admin/templates${path}`, {
+        headers: { cookie, "content-type": "application/json", origin }, method: input ? "POST" : "GET",
+        body: input ? JSON.stringify(input) : undefined,
+      });
+    }
+    const context = (connectionId = connectionA.id) => ({ params: Promise.resolve({ connectionId }) });
+    const input = { name: "pedido_listo", language: "es", category: "UTILITY", body: "Tu pedido ya está listo para recoger." };
+    type Remote = { id: string; name: string; status: string; category: string; language: string; components: { type: string; text: string }[] };
+    const remote: Remote[] = ["APPROVED", "REJECTED"].map((status, index) => ({
+      id: `${101 + index}`, name: `existing_${index}`, status, category: "UTILITY", language: "es",
+      components: [{ type: "BODY", text: "Plantilla oficial existente" }],
+    }));
+    const calls: string[] = [];
+    let writeCount = 0;
+    let nextId = 700;
+    let result: "success" | "lost" | "lost_empty" | "duplicate" | "rejected" = "success";
+    const entered = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    let breakLookup = false;
+    const requestMock = fixtureTest.mock.method(https, "request", ((url: URL,
+      options: { method: string; headers: { Authorization: string }; signal: AbortSignal },
+      callback: (response: Readable) => void,
+    ) => {
+      assert.equal(url.origin, "https://graph.facebook.com");
+      const other = url.pathname === `/v27.0/${otherTemplateAsset.wabaId}/message_templates`;
+      const asset = other ? otherTemplateAsset : templateAsset;
+      assert.equal(url.pathname, `/v27.0/${asset.wabaId}/message_templates`);
+      assert.equal(options.headers.Authorization, `Bearer ${asset.token}`);
+      assert.match(url.searchParams.get("appsecret_proof") ?? "", /^[a-f0-9]{64}$/);
+      const client = new EventEmitter();
+      function reply(statusCode: number, data: unknown) {
+        callback(Object.assign(Readable.from([Buffer.from(JSON.stringify(data))]), { statusCode }));
+      }
+      return Object.assign(client, {
+        end(payload?: string) {
+          queueMicrotask(() => {
+            void (async () => {
+              const name = url.searchParams.get("name");
+              const after = url.searchParams.get("after");
+              calls.push(`${options.method}:${name ?? after ?? ""}`);
+              if (options.method === "GET") {
+                if (other) return reply(200, { data: [{ ...remote[0], id: "200", name: "otro_negocio" }] });
+                if (breakLookup) return reply(503, {});
+                if (name) return reply(200, { data: remote.filter(row => row.name === name) });
+                if (after) return reply(200, { data: remote.slice(1) });
+                return reply(200, { data: remote.slice(0, 1), paging: { next: "https://ignored.invalid/private", cursors: { after: "cursor-2" } } });
+              }
+              writeCount++;
+              const body = JSON.parse(payload ?? "");
+              assert.deepEqual(body, {
+                name: body.name, language: input.language, category: input.category,
+                components: [{ type: "BODY", text: input.body }],
+              });
+              if (body.name === "concurrente") { entered.resolve(); await released.promise; }
+              if (result === "rejected") return reply(400, { error: { message: `${templateAsset.token} raw upstream detail` } });
+              if (result === "duplicate") return reply(400, { error: { code: 100, error_subcode: 2388024 } });
+              if (result === "lost_empty") return client.emit("error", new Error(templateAsset.token));
+              const created = { ...body, id: `${nextId++}`, status: "PENDING", category: "MARKETING" };
+              remote.push(created);
+              if (result === "lost") return client.emit("error", new Error(templateAsset.token));
+              reply(200, { id: created.id, status: created.status, category: created.category });
+            })().catch(error => client.emit("error", error));
+          });
+        },
+      });
+    }) as unknown as typeof https.request);
+    syncBuiltinESMExports();
+    fixtureTest.after(() => { requestMock.mock.restore(); syncBuiltinESMExports(); });
+
+    const post = (name: string = input.name, cookie = ownerCookie, id = connectionA.id) =>
+      submitOfficial(admin(`/meta/${id}`, cookie, { ...input, name }), context(id));
+    const get = (query = "", cookie = ownerCookie, id = connectionA.id) =>
+      listOfficial(admin(`/meta/${id}${query}`, cookie), context(id));
+    assert.equal((await get("", "")).status, 401);
+    assert.equal((await get("", ownerBCookie)).status, 404);
+    assert.equal((await post(input.name, ownerCookie, connectionB.id)).status, 404);
+    assert.equal((await post(input.name, operatorCookie)).status, 403);
+    for (const fields of [{ category: "AUTHENTICATION" }, { body: "Hola {{1}}" }, { body: "x".repeat(1025) }, { components: [] }]) {
+      assert.equal((await submitOfficial(admin("/meta/test", ownerCookie, { ...input, ...fields }), context())).status, 400);
+    }
+    await db.whatsAppConnection.update({ where: { id: connectionA.id }, data: { metaCredentialExpiresAt: new Date(1) } });
+    assert.deepEqual(await (await get()).json(), {
+      code: "INACTIVE_CONNECTION", error: "La conexión Meta está inactiva o su credencial está vencida.",
+    });
+    assert.equal((await post()).status, 409);
+    assert.equal(calls.length, 0);
+    await db.whatsAppConnection.update({ where: { id: connectionA.id }, data: { metaCredentialExpiresAt: connectionA.metaCredentialExpiresAt } });
+
+    const internalInput = { name: "Texto interno", type: "MESSAGE", content: "Para el flujo local" };
+    const internal = await createInternal(admin("", ownerCookie, internalInput));
+    assert.equal(internal.status, 201);
+    const internalId = (await internal.json()).template.id;
+    assert.equal(calls.length, 0);
+    const otherCatalog = await (await get("", ownerBCookie, connectionB.id)).json();
+    assert.deepEqual(otherCatalog.templates.map((row: Remote) => row.name), ["otro_negocio"]);
+    const first = await get("", operatorCookie);
+    assert.equal(first.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(await first.json(), {
+      templates: [{ id: "101", name: "existing_0", language: "es", status: "APPROVED", category: "UTILITY", body: "Plantilla oficial existente" }],
+      nextCursor: "cursor-2",
+    });
+    const second = await (await get("?after=cursor-2")).json();
+    assert.equal(second.templates[0].status, "REJECTED");
+    assert.equal(second.nextCursor, null);
+    const created = await post();
+    assert.equal(created.status, 201);
+    assert.deepEqual(await created.json(), {
+      template: { ...input, id: "700", status: "PENDING", category: "MARKETING" }, existing: false,
+    });
+    assert.equal((await post()).status, 200);
+    assert.equal(writeCount, 1);
+    const unchanged = await (await listInternal(admin("", ownerCookie))).json();
+    assert.deepEqual(unchanged.templates.map((template: { id: string; content: string }) =>
+      [template.id, template.content]), [[internalId, internalInput.content]]);
+
+    result = "lost";
+    const lost = await post("respuesta_perdida");
+    assert.equal(lost.status, 502);
+    const lostBody = await lost.text();
+    assert.match(lostBody, /UNCONFIRMED/);
+    assert(!lostBody.includes(templateAsset.token));
+    assert.equal((await (await get("?name=respuesta_perdida&language=es")).json()).templates[0].id, "701");
+    const replay = await post("respuesta_perdida");
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).template.id, "701");
+    assert.equal(writeCount, 2);
+
+    result = "lost_empty";
+    assert.equal((await post("no_confirmada")).status, 502);
+    breakLookup = true;
+    assert.equal((await post("no_confirmada")).status, 502);
+    assert.equal(writeCount, 3);
+    breakLookup = false;
+    result = "success";
+    assert.equal((await post("no_confirmada")).status, 201);
+    assert.deepEqual(calls.slice(-2), ["GET:no_confirmada", "POST:"]);
+
+    result = "rejected";
+    const rejected = await post("no_valida");
+    assert.equal(rejected.status, 422);
+    assert(!/raw upstream detail|mock_only/.test(await rejected.text()));
+    result = "duplicate";
+    assert.equal((await (await post("duplicado_en_meta")).json()).code, "DUPLICATE");
+
+    result = "success";
+    const concurrent = post("concurrente");
+    try {
+      await entered.promise;
+      assert.equal((await (await post("concurrente")).json()).code, "IN_PROGRESS");
+    } finally {
+      released.resolve();
+    }
+    assert.equal((await concurrent).status, 201);
+    assert.equal(remote.filter(row => row.name === "concurrente").length, 1);
   });
 
   const host = "one-touch-ecommerce.vercel.app";

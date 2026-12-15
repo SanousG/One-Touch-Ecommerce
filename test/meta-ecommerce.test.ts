@@ -193,6 +193,18 @@ test("M4 · Ecommerce Next + PostgreSQL + Graph loopback", { timeout: 100_000 },
   }
   const cookieA = await login(a.tenantId);
   const cookieB = await login(b.tenantId);
+  await t.test("Dashboard Plantillas conserva el catálogo interno y ofrece la pestaña oficial", async () => {
+    const headers = { cookie: cookieA };
+    const internal = await fetch(`${origin}/dashboard/templates`, { headers });
+    assert.equal(internal.status, 200);
+    assert.match(await internal.text(), /Contenido reutilizable por los bloques Mensaje y Checkout/);
+    const official = await fetch(`${origin}/dashboard/templates?tab=meta`, { headers });
+    assert.equal(official.status, 200);
+    const html = await official.text();
+    assert.match(html, /Plantillas internas/);
+    assert.match(html, /Plantillas oficiales Meta/);
+    assert.match(html, /No hay conexiones Meta activas/);
+  });
   const admin = (
     path: string, cookie = cookieA, method = "GET", input?: unknown, extraHeaders?: Record<string, string>,
   ) => fetch(`${origin}/api/admin/${path}`, {
